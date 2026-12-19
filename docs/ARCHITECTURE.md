@@ -38,7 +38,7 @@ sivix/
 ├── assets/fonts/              Adwaita Sans (OFL), shipped as a file, not embedded
 ├── dist/mirage.sha256         SHA-256 of the mirage.exe the installer ships (baked in at build)
 ├── apps/sivix-files           Sivix Files, the file manager (own exe; embedded in SivixOS.exe)
-├── apps/sivix-settings        Sivix Settings (own exe; embedded in SivixOS.exe): home, search, native toggles, ms-settings links
+├── apps/sivix-settings        Sivix Settings (own exe; embedded in SivixOS.exe): Sivix-only pages (updates, shell, widgets, window effects, Files, dock), search, update banner
 ├── crates/sivix-settings-core Settings' catalog of pages and the search over it
 ├── crates/sivix-files-core    Files' pure logic: folder reading, sorting, selection, grid layout, text editing, dock-pin edit
 └── docs/
@@ -203,7 +203,7 @@ Cuts for Mirage, in order of payoff:
 3. Open and close Quick Settings and the calendar on each monitor, repeatedly and fast, including reversing mid-animation. Nothing jumps, and the overlay's dropped count stays at 0 on a 144 Hz display.
 4. Toggle Wi-Fi, Bluetooth, Dark Style (the whole UI restyles) and Power Mode. Drag the volume slider, then press the hardware volume keys: the slider and the top-bar icon follow. Scroll over the status area to change the volume.
 5. Dash: open and close apps. Items slide in and out, the background width animates, dots appear, the label shows on hover. Maximize a window: the Dash slides away. Push the pointer to the bottom edge: it comes back.
-6. Start a fullscreen game or video on one monitor: only that monitor's top bar hides.
+6. Start a fullscreen game or video on one monitor: only that monitor's top bar hides. A browser or video player in F11 / fullscreen mode counts too, and so does a maximized window while Windows reports the user as busy (presentation or fullscreen mode). A normal maximized window keeps the bar. The log (`%LOCALAPPDATA%\SivixOS\sivix.log`) says "fullscreen app in front, hiding top bar" with the window's details when it decides to hide.
 7. Kill only the shell, not the watchdog: `scripts\kill-shell.ps1`. The taskbar comes back immediately, and the watchdog restarts the shell, which hides it again. Do it three times in a minute: the watchdog gives up and leaves the Windows taskbar. (`taskkill /im SivixOS.exe` kills both processes, since they're the same exe; then the next start restores first and recovers.)
 8. Restart Explorer (`taskkill /f /im explorer.exe & start explorer`): the taskbar is hidden again within a second.
 9. Plug or unplug the second monitor and change its scale: the bars rebuild.
@@ -224,6 +224,8 @@ Nothing in Sivix Files has been run on Windows by its author; this is the first 
 19. Move the window to a monitor with a different scale: the layout re-scales without blur.
 20. Dock: delete `%LOCALAPPDATA%\SivixOS\files-pinned`, restart Sivix OS: Mirage's dock shows *Files* where *File Explorer* was, and `%APPDATA%\Mirage\config.json.before-sivixos` exists. Clicking the dock icon opens Files; a second click focuses the same window.
 
+21b. Files looks: Settings → Sivix Files → *Look: Windows style*, then click into an open Files window. It becomes a tab strip, address bar, command bar and details list; the buttons grey out with no selection, *Sort* and *View* open menus, clicking a column heading sorts by it and clicking it again reverses. *Look: Glass* gives a floating sidebar, translucent tiles and a dock with New, Sort, View and More. *Look: Classic* returns to the original. In all three: drag the empty header to move the window, search, rename in place, resize, toggle grid and list.
+
 21a. Refresh: the circular-arrow button beside Up reloads the folder (create a file in Explorer, press it: the file appears) and re-reads drive free space. Sort by Size, descending, switch to the list view, turn on hidden files, resize the window, close Files and reopen it: all of it comes back. Deleting `%APPDATA%\SivixFiles\settings.txt` restores the defaults.
 
 ### Desktop widgets
@@ -235,17 +237,30 @@ Nothing in the widgets has been run on Windows by its author.
 30. Clicking empty desktop between and around the widgets works as normal (icons select, the desktop menu opens). Right next to a widget (within about 8 px) clicks are swallowed by it.
 31. Weather shows *Add your city* until you click it (or use Settings → Widgets → Weather: find my city). The confirmation names ipapi.co. Afterwards the card shows your city, temperature, conditions, high and low and the next five hours. Turning Wi-Fi off keeps the last reading.
 32. Play something in Spotify or a browser: the media card shows the title and artist within about two seconds; the play/pause, previous and next buttons act like the keyboard's media keys.
-33. Settings → Sivix desktop → Widgets: *Turn widgets off*, the four *Look* entries, and the *Show or hide* entries each restart the shell and the change shows.
+33. Settings → Desktop widgets: *Turn widgets off*, the four *Look* entries, and the *Show or hide* entries each restart the shell and the change shows.
 34. Change the scale or plug a monitor: the widgets are rebuilt for the main monitor.
 
 ### Sivix Settings
 
 Nothing in Sivix Settings has been run on Windows by its author; this is the first pass over it.
 
-21. Start `SivixSettings.exe`: a dark window, your name with a red avatar, a search box, six toggle tiles and twelve category cards. Tiles show *…* for a moment and then On/Off (or *Not available* on a PC without Bluetooth). Drag the header, resize, maximise: same behaviour as Files.
-22. Click *Dark style*: Windows and apps switch between dark and light. Click *Transparency* and *Notifications*: the matching Windows pages (Colours, Notifications) show the same state afterwards.
-23. Open *Personalization*, *System* and *Privacy & security* from their cards: rows are grouped, the scroll bar appears, Esc or the back arrow returns. Open *System*: the *Brightness* and *Volume* sliders follow the real values and change them while dragging (Brightness says *Not available* on a desktop monitor without DDC/CI).
-24. Click a link row such as *Night light* or *Default apps*: Windows' own page opens. A few of the ~150 `ms-settings:` addresses may differ between Windows builds: note any that open the wrong page.
-25. Type `vpn`, `night`, `default apps` anywhere in the window: results appear with the category in grey, best match first; Down/Up/Enter opens one; Ctrl+K focuses the box; an empty result shows a hint.
-26. *Sivix desktop → Welcome tour* reopens setup; *Show file extensions* and *Show hidden files* change Explorer and Sivix Files.
+21. Start `SivixSettings.exe`: a dark window, your name with a red avatar, a search box, an update banner and six category cards (Updates, Sivix OS, Desktop widgets, Windows & motion, Sivix Files, Dock). Drag the header, resize, maximise: same behaviour as Files.
+22. The banner says *Checking GitHub…* and then *You have 0.2.0, the latest version.*, *No release has been published on GitHub yet.* or *Version X is ready to install*. With no network it says it couldn't reach GitHub. *Check for updates* re-checks.
+23. Publish a release (by the repo owner) tagged higher than the installed version with a `SivixOS.zip` asset: the banner offers *Update*. One click: Settings closes, the desktop restarts, and `sivix.log` has `update: applying…` then `update: installed file replaced`. Afterwards Settings → banner shows the new version. Put the exe in a protected folder to see the "couldn't be put in place" message.
+24. *Sivix OS → More → Windows Settings* opens Windows' own Settings. Nothing else in Settings is a Windows page.
+25. Type `jelly`, `glass`, `github`: results appear with the category in grey; Down/Up/Enter opens one; Ctrl+K focuses the box.
+26. *Sivix OS → Welcome tour* reopens setup; *Sivix Files → Show file extensions* and *Show hidden files* change Explorer and Sivix Files.
 27. Dock: delete `%LOCALAPPDATA%\SivixOS\settings-pinned`, restart Sivix OS: the dock shows *Settings* (Sivix) where Windows Settings was.
+
+35. Widgets: hold left click on a widget and drag; it follows the pointer, stays on screen and below the top bar, and is where you left it after restarting Sivix OS. A plain click still opens its app. The clock's "PM" is not cut off.
+36. Windows key: the overview opens with the search pill sliding in, a red ring with one ripple, and a blinking caret; typing starts searching at once. Clicking the pill keeps the overview open; clicking empty backdrop still closes it.
+37. Quick Settings: Power Mode cycles Power Saver / Balanced / Performance and Dark Style switches Windows' theme. If either fails, the tile snaps back and sivix.log says why.
+38. Setup has a "How should Files look?" page after the widgets page, with three cards (Classic, Windows style, Glass) and *Not now*. The summary's *Look* row names the choice. Whatever is picked is `files_look` in `config.json`, and Settings → Sivix Files lists the same three looks.
+
+## Drag animations
+`apps/sivix-shell/src/dragfx.rs`: EVENT_SYSTEM_MOVESIZESTART/END hooks (winevents.rs) start and end a 16 ms timer (`TIMER_DRAGFX`). One click-through overlay (WS_EX_LAYERED|TRANSPARENT, set at creation) is window-sized (the dragged window plus a margin) and moves with it each tick; it draws glow/ghost/outline/ring layers around `DWMWA_EXTENDED_FRAME_BOUNDS` of the dragged window. Foreign windows' pixels cannot be bent, so Jelly is a spring-lagged outline. Choice: `Config.drag_fx`, read from disk at each drag so Settings applies at once. Unverified on real Windows.
+
+## Updater
+`crates/sivix-core/src/update.rs` (pure, tested): parses `GET /repos/ISivixI/sivix-os/releases/latest`, compares versions numerically, picks the `SivixOS.zip` asset (only from `github.com/ISivixI/sivix-os/releases/download/`) and its `sha256:` digest. `apps/sivix-settings/src/updater.rs`: worker threads run `curl.exe` (check, download) and `tar.exe` (extract `SivixOS.exe`), verify the digest and an `MZ`/size check, post `WM_UPDATE`. Install = run the new exe as `SivixOS.exe --apply-update <installed path>` (`apps/sivix-shell/src/main.rs`): it asks the shell to quit, waits for the watchdog mutex to clear, copies itself to `<installed>.new`, renames the old file to `.old`, renames `.new` into place and starts it; the next start deletes `.old` and `%LOCALAPPDATA%\SivixOS\update`. Read-only towards GitHub. Unverified on real Windows.
+
+Settings scope: `crates/sivix-settings-core/src/catalog.rs` lists only Sivix OS pages; the registry/API switch tables in `switches.rs` remain for future native pages but no page uses them.

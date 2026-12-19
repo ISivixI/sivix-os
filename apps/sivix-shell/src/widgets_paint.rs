@@ -230,7 +230,13 @@ fn clock(p: &Painter, st: WidgetStyle, x: f32, y: f32, wd: f32, _h: f32, d: &Dat
     let l = look(st);
     let sh = st != WidgetStyle::Light;
     let big = if st == WidgetStyle::Minimal { Weight::Regular } else { Weight::Semibold };
-    txt(p, sh, &d.time, x, y, wd, 100.0, 92.0, big, Align::Leading, l.text);
+    // Shrink the time to fit rather than let "PM" run off the edge.
+    let mut size = 92.0;
+    let (tw, _) = p.measure(&d.time, size, big);
+    if tw > wd - 8.0 {
+        size = (size * (wd - 8.0) / tw).floor();
+    }
+    txt(p, sh, &d.time, x, y, wd, 100.0, size, big, Align::Leading, l.text);
     txt(p, sh, &d.date, x + 2.0, y + 98.0, wd, 30.0, 18.0, Weight::Medium, Align::Leading, l.text);
 }
 

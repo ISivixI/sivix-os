@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use sivix_compositor::{now_seconds, Align, FrameClock, Gpu, Layer, Painter, Weight};
 use sivix_core::config::{Accent, Config, StyleMode};
+use sivix_core::drag_fx::DragFx;
+use sivix_core::files_look::FilesLook;
 use sivix_core::log;
 use sivix_core::widgets::WidgetStyle;
 use sivix_debloat::Preset;
@@ -48,7 +50,7 @@ fn cap_x() -> f32 {
 fn cap_y() -> f32 {
     FH - CAP_H - 4.0
 }
-const PAGES: usize = 8;
+const PAGES: usize = 10;
 const BRAND_RED: Color = Color::hex(0xe01b24);
 const FG: Color = Color::WHITE;
 const DIM: Color = Color::rgba8(255, 255, 255, 150);
@@ -98,6 +100,10 @@ enum Hit {
     Compare,
     /// A look on the widget picker.
     Widget(WidgetStyle),
+    /// A look on the "How should Files look?" page.
+    Look(FilesLook),
+    /// A drag animation on the "How should windows move?" page.
+    Fx(DragFx),
     /// Something inside the drawer or the compare table.
     Ov(OvHit),
 }
@@ -121,6 +127,10 @@ enum ItemKind {
     SpeedNote,
     SpeedCompare,
     WidgetCard(WidgetStyle),
+    LookCard(FilesLook),
+    LookNote,
+    FxCard(DragFx),
+    FxNote,
     Summary,
     DoneCheck,
     DoneText,
@@ -168,6 +178,10 @@ struct Choices {
     speed: Option<Preset>,
     /// Desktop widgets and their look; None = no widgets.
     widgets: Option<WidgetStyle>,
+    /// How Sivix Files looks.
+    files: FilesLook,
+    /// What is drawn around a window while it is dragged.
+    drag: DragFx,
 }
 
 /// Work done on background threads, handed back through these slots.
@@ -541,6 +555,8 @@ impl Setup {
                     .and_then(|id| sivix_wallpapers::DESIGNS.iter().position(|d| d.id == id)),
                 speed: Some(Preset::Balanced),
                 widgets: base.widgets.enabled.then_some(base.widgets.style),
+                files: base.files_look,
+                drag: base.drag_fx,
             },
             widgets_picking: false,
             overlay: None,
@@ -769,13 +785,14 @@ impl Setup {
         match self.page {
             0 => "Get Started",
             6 if !self.widgets_picking => "Add widgets",
-            7 => "Start Sivix OS",
+            7 | 8 => "Continue",
+            9 => "Start Sivix OS",
             _ => "Next",
         }
     }
 
     fn skip_label(&self) -> &'static str {
-        if self.page == 6 {
+        if (6..=8).contains(&self.page) {
             "Not now"
         } else {
             "Skip"
@@ -1174,6 +1191,97 @@ impl Setup {
             7 => {
                 items.push(self.item(
                     r,
+                    Rect::new(0.0, 44.0, FW, 90.0),
+                    ItemKind::Title(
+                        "How should Files look?",
+                        "Pick a look for your file manager. Each one works the same way underneath.",
+                    ),
+                    0.0,
+                    None,
+                ));
+                let (cw, gap) = (300.0, 30.0);
+                let x0 = (FW - 3.0 * cw - 2.0 * gap) / 2.0;
+                for (i, look) in FilesLook::ALL.into_iter().enumerate() {
+                    let rect = Rect::new(x0 + i as f32 * (cw + gap), 140.0, cw, 330.0);
+                    let mut it = self.item(
+                        r,
+                        rect,
+                        ItemKind::LookCard(look),
+                        0.06 + i as f32 * 0.06,
+                        Some(Hit::Look(look)),
+                    );
+                    // A miniature of the real window, drawn once.
+                    let (pw, ph) = (276.0_f32, 168.0_f32);
+                    let (lw, lh) = (self.px(pw), self.px(ph));
+                    let mut kid = child(&self.gpu, &it.layer);
+                    let _ = kid.draw(&self.gpu, lw, lh, self.s, |p| {
+                        crate::files_preview::paint(p, look, pw, ph)
+                    });
+                    kid.set_clip(&self.gpu, [0.0, 0.0, lw as f32, lh as f32], 12.0 * self.s);
+                    kid.set_offset(12.0 * self.s, 12.0 * self.s);
+                    it.kids.push(kid);
+                    items.push(it);
+                }
+                items.push(self.item(
+                    r,
+                    Rect::new(0.0, 486.0, FW, 28.0),
+                    ItemKind::LookNote,
+                    0.30,
+                    None,
+                ));
+            }
+            8 => {
+                items.push(self.item(
+                    r,
+                    Rect::new(0.0, 44.0, FW, 90.0),
+                    ItemKind::Title(
+                        "How should windows move?",
+                        "Pick an animation for when you drag a window around. It works on every app.",
+                    ),
+                    0.0,
+                    None,
+                ));
+                let (cw, gap) = (214.0, 20.0);
+                let x0 = (FW - 4.0 * cw - 3.0 * gap) / 2.0;
+                let accent = self.accent();
+                for (i, fx) in DragFx::ALL.into_iter().take(4).enumerate() {
+                    let rect = Rect::new(x0 + i as f32 * (cw + gap), 128.0, cw, 322.0);
+                    let mut it = self.item(
+                        r,
+                        rect,
+                        ItemKind::FxCard(fx),
+                        0.06 + i as f32 * 0.05,
+                        Some(Hit::Fx(fx)),
+                    );
+                    let (pw, ph) = (190.0_f32, 136.0_f32);
+                    let (lw, lh) = (self.px(pw), self.px(ph));
+                    let mut kid = child(&self.gpu, &it.layer);
+                    let _ = kid.draw(&self.gpu, lw, lh, self.s, |p| {
+                        crate::dragfx_preview::paint(p, fx, pw, ph, accent)
+                    });
+                    kid.set_clip(&self.gpu, [0.0, 0.0, lw as f32, lh as f32], 12.0 * self.s);
+                    kid.set_offset(12.0 * self.s, 12.0 * self.s);
+                    it.kids.push(kid);
+                    items.push(it);
+                }
+                items.push(self.item(
+                    r,
+                    Rect::new((FW - 240.0) / 2.0, 462.0, 240.0, 40.0),
+                    ItemKind::FxCard(DragFx::Off),
+                    0.28,
+                    Some(Hit::Fx(DragFx::Off)),
+                ));
+                items.push(self.item(
+                    r,
+                    Rect::new(0.0, 514.0, FW, 28.0),
+                    ItemKind::FxNote,
+                    0.32,
+                    None,
+                ));
+            }
+            9 => {
+                items.push(self.item(
+                    r,
                     Rect::new(0.0, 56.0, FW, 90.0),
                     ItemKind::Title(
                         "Ready when you are",
@@ -1382,6 +1490,51 @@ impl Setup {
                     p.icon("object-select", r.w - 42.0, r.h - 42.0, 16.0, Color::WHITE);
                 }
             }
+            ItemKind::LookCard(look) => {
+                let sel = choice.files == look;
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc.with_alpha(0.14) } else { CARD });
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
+                p.fill_rrect(12.0, 12.0, 276.0, 168.0, 12.0, Color::BLACK.with_alpha(0.25));
+                // Radio, name, blurb.
+                p.stroke_rrect(22.0, 200.0, 20.0, 20.0, 10.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
+                if sel {
+                    p.fill_circle(32.0, 210.0, 5.0, acc);
+                }
+                p.text(look.label(), 52.0, 194.0, r.w - 64.0, 32.0, 19.0, Weight::Bold, Align::Leading, FG);
+                p.text_wrapped(look.blurb(), 22.0, 236.0, r.w - 44.0, 84.0, 13.5, Weight::Regular, Align::Leading, DIM);
+                if sel {
+                    p.fill_circle(r.w - 30.0, 210.0, 12.0, acc);
+                    p.icon("object-select", r.w - 38.0, 202.0, 16.0, Color::WHITE);
+                }
+            }
+            ItemKind::FxCard(DragFx::Off) => {
+                let sel = choice.drag == DragFx::Off;
+                p.fill_rrect(0.0, 0.0, r.w, r.h, r.h / 2.0, if sel { acc.with_alpha(0.14) } else { CARD });
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, r.h / 2.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
+                p.stroke_rrect(16.0, r.h / 2.0 - 9.0, 18.0, 18.0, 9.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
+                if sel {
+                    p.fill_circle(25.0, r.h / 2.0, 4.5, acc);
+                }
+                p.text(DragFx::Off.label(), 46.0, 0.0, r.w - 56.0, r.h, 15.0, Weight::Medium, Align::Leading, FG);
+            }
+            ItemKind::FxCard(fx) => {
+                let sel = choice.drag == fx;
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc.with_alpha(0.14) } else { CARD });
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
+                p.fill_rrect(12.0, 12.0, 190.0, 136.0, 12.0, Color::BLACK.with_alpha(0.25));
+                p.stroke_rrect(18.0, 170.0, 18.0, 18.0, 9.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
+                if sel {
+                    p.fill_circle(27.0, 179.0, 4.5, acc);
+                }
+                p.text(fx.label(), 44.0, 164.0, r.w - 54.0, 30.0, 16.0, Weight::Bold, Align::Leading, FG);
+                p.text_wrapped(fx.blurb(), 18.0, 204.0, r.w - 36.0, 100.0, 13.0, Weight::Regular, Align::Leading, DIM);
+            }
+            ItemKind::FxNote => {
+                p.text("You can change this any time in Settings, under Windows.", 0.0, 0.0, r.w, r.h, 14.5, Weight::Regular, Align::Center, DIM);
+            }
+            ItemKind::LookNote => {
+                p.text("You can change this any time in Settings, under Files.", 0.0, 0.0, r.w, r.h, 14.5, Weight::Regular, Align::Center, DIM);
+            }
             ItemKind::Summary => {
                 p.fill_rrect(0.0, 0.0, r.w, r.h, 20.0, CARD);
                 p.stroke_rrect(0.0, 0.0, r.w, r.h, 20.0, CARD_BORDER, 1.0);
@@ -1411,7 +1564,7 @@ impl Setup {
                     None => "No desktop widgets. You can add them later in Settings.".to_string(),
                 };
                 let rows: [(&str, &str, String); 7] = [
-                    ("color-select", "Look", format!("{} style, {} accent", style_label(choice.style), accent_name)),
+                    ("color-select", "Look", format!("{} style, {} accent. Files: {}. Dragging: {}.", style_label(choice.style), accent_name, choice.files.label(), choice.drag.label())),
                     ("image-x-generic", "Wallpaper", wallpaper),
                     ("view-dual", "Taskbar", taskbar),
                     ("power-profile-performance", "Speed and cleanup", speed_row),
@@ -1477,7 +1630,9 @@ impl Setup {
                 ItemKind::AccentDot(_) => r.w / 2.0,
                 ItemKind::TaskbarStatus => 18.0,
                 ItemKind::SpeedInfo(_) | ItemKind::SpeedCompare => r.h / 2.0,
-                ItemKind::SpeedCard(_) | ItemKind::WidgetCard(_) => 18.0,
+                ItemKind::SpeedCard(_) | ItemKind::WidgetCard(_) | ItemKind::LookCard(_) => 18.0,
+                ItemKind::FxCard(DragFx::Off) => r.h / 2.0,
+                ItemKind::FxCard(_) => 18.0,
                 ItemKind::WallpaperTile(None) => r.h / 2.0,
                 ItemKind::WallpaperTile(Some(_)) => 14.0,
                 _ => 16.0,
@@ -1516,6 +1671,8 @@ impl Setup {
             (0.5, 0.3),
             (0.5, 0.4),
             (0.5, 0.45),
+            (0.5, 0.4),
+            (0.5, 0.35),
             (0.5, 0.4),
         ];
         let (gx, gy) = glow[idx.min(glow.len() - 1)];
@@ -1560,6 +1717,8 @@ impl Setup {
                     | ItemKind::Feature(_)
                     | ItemKind::SpeedCard(_)
                     | ItemKind::WidgetCard(_)
+                    | ItemKind::LookCard(_)
+                    | ItemKind::FxCard(_)
                     | ItemKind::DoneText
             ) {
                 self.draw_item(it);
@@ -1624,6 +1783,8 @@ impl Setup {
                 self.show_page(7, 1.0);
                 return;
             }
+            7 => self.choice.files = self.base.files_look,
+            8 => self.choice.drag = self.base.drag_fx,
             _ => {}
         }
         self.go_next();
@@ -1644,6 +1805,8 @@ impl Setup {
         cfg.appearance.style = self.choice.style;
         cfg.appearance.accent = accent_enum(self.choice.accent);
         cfg.setup_done = true;
+        cfg.files_look = self.choice.files;
+        cfg.drag_fx = self.choice.drag;
         cfg.widgets.enabled = self.choice.widgets.is_some();
         if let Some(st) = self.choice.widgets {
             cfg.widgets.style = st;
@@ -1720,6 +1883,18 @@ impl Setup {
             Hit::Widget(st) => {
                 if self.choice.widgets != Some(st) {
                     self.choice.widgets = Some(st);
+                    self.redraw_selection();
+                }
+            }
+            Hit::Look(l) => {
+                if self.choice.files != l {
+                    self.choice.files = l;
+                    self.redraw_selection();
+                }
+            }
+            Hit::Fx(f) => {
+                if self.choice.drag != f {
+                    self.choice.drag = f;
                     self.redraw_selection();
                 }
             }

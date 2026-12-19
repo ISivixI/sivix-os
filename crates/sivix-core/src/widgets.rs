@@ -80,6 +80,9 @@ pub struct WidgetsCfg {
     pub fahrenheit: Option<bool>,
     /// City for the weather widget, e.g. "Chicago". Empty = ask Windows where we are.
     pub city: String,
+    /// Widgets the user has dragged somewhere: kind id -> top-left corner (logical px).
+    /// A widget that is not here sits in its column.
+    pub positions: std::collections::BTreeMap<String, [f32; 2]>,
 }
 
 impl Default for WidgetsCfg {
@@ -95,6 +98,7 @@ impl Default for WidgetsCfg {
             note: true,
             fahrenheit: None,
             city: String::new(),
+            positions: Default::default(),
         }
     }
 }
@@ -122,12 +126,24 @@ impl WidgetKind {
     /// Logical px. The clock has no card in some styles but keeps the same footprint.
     pub fn size(self) -> (f32, f32) {
         match self {
-            WidgetKind::Clock => (340.0, 132.0),
+            WidgetKind::Clock => (420.0, 132.0),
             WidgetKind::Weather => (320.0, 190.0),
             WidgetKind::Media => (320.0, 92.0),
             WidgetKind::Calendar => (260.0, 246.0),
             WidgetKind::System => (260.0, 190.0),
             WidgetKind::Note => (260.0, 126.0),
+        }
+    }
+
+    /// The word used to remember where the user put this widget.
+    pub fn id(self) -> &'static str {
+        match self {
+            WidgetKind::Clock => "clock",
+            WidgetKind::Weather => "weather",
+            WidgetKind::Calendar => "calendar",
+            WidgetKind::System => "system",
+            WidgetKind::Media => "media",
+            WidgetKind::Note => "note",
         }
     }
 
@@ -180,6 +196,13 @@ pub struct Placed {
 pub const MARGIN: f32 = 48.0;
 pub const GAP: f32 = 16.0;
 
+/// Keep a widget's top-left corner so the whole widget stays on screen and below the bar.
+pub fn clamp_pos(x: f32, y: f32, w: f32, h: f32, screen_w: f32, screen_h: f32, top: f32) -> (f32, f32) {
+    let max_x = (screen_w - w).max(0.0);
+    let max_y = (screen_h - h).max(top);
+    (x.clamp(0.0, max_x), y.clamp(top, max_y))
+}
+
 /// Places the enabled widgets in two columns, top to bottom, inside the usable part of
 /// a screen (logical px): `top` is the bottom edge of the top bar, `bottom` the space
 /// kept free for the dock. A widget that doesn't fit is left out rather than overlapping
@@ -193,6 +216,12 @@ pub fn layout(cfg: &WidgetsCfg, screen_w: f32, screen_h: f32, top: f32, bottom: 
                 continue;
             }
             let (w, h) = k.size();
+            if let Some(pos) = cfg.positions.get(k.id()) {
+                // Put there by the user: keep it on screen, and leave the column alone.
+                let (x, y) = clamp_pos(pos[0], pos[1], w, h, screen_w, screen_h, top);
+                out.push(Placed { kind: k, x, y, w, h });
+                continue;
+            }
             if y + h > screen_h - bottom {
                 continue;
             }
@@ -406,6 +435,23 @@ pub fn note_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_widgets_keep_their_place_and_stay_on_screen() {
+        let mut cfg = WidgetsCfg::default();
+        cfg.positions.insert("clock".into(), [500.0, 300.0]);
+        cfg.positions.insert("note".into(), [9000.0, -50.0]);
+        let l = layout(&cfg, 1920.0, 1080.0, 32.0, 100.0);
+        let clock = l.iter().find(|p| p.kind == WidgetKind::Clock).unwrap();
+        assert_eq!((clock.x, clock.y), (500.0, 300.0));
+        let note = l.iter().find(|p| p.kind == WidgetKind::Note).unwrap();
+        assert_eq!(note.x, 1920.0 - note.w);
+        assert_eq!(note.y, 32.0);
+        // The weather was under the clock; with the clock moved it takes the top slot.
+        let weather = l.iter().find(|p| p.kind == WidgetKind::Weather).unwrap();
+        assert_eq!(weather.x, MARGIN);
+        assert_eq!(weather.y, 32.0 + 34.0);
+    }
 
     #[test]
     fn defaults_and_old_configs() {

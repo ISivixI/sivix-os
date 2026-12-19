@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::*;
 use crate::native::{self, Val};
 use crate::theme::*;
+use crate::updater::UpdateState;
 
 pub const TIMER_CARET: usize = 1;
 
@@ -99,7 +100,6 @@ impl App {
         self.st.query.set_text("");
         self.st.focus_search = false;
         self.st.view = View::Home;
-        native::spawn_read(self.st.hwnd, QUICK.iter().map(|q| q.0).collect());
         self.transition();
     }
 
@@ -156,6 +156,44 @@ impl App {
         }
     }
 
+    /// The banner on the home screen: install when something is ready, otherwise check.
+    fn update_click(&mut self) {
+        if self.st.update.busy() {
+            return;
+        }
+        if matches!(self.st.update, UpdateState::Available(_)) {
+            self.update_install();
+        } else {
+            self.update_check();
+        }
+    }
+
+    fn update_check(&mut self) {
+        if self.st.update.busy() {
+            return;
+        }
+        self.st.update = UpdateState::Checking;
+        crate::updater::spawn_check(self.st.hwnd);
+        self.mark_all();
+    }
+
+    fn update_install(&mut self) {
+        match self.st.update.clone() {
+            UpdateState::Available(rel) => {
+                sivix_core::log::line(&format!("update: installing {}", rel.tag));
+                self.st.update = UpdateState::Downloading(rel.clone());
+                crate::updater::spawn_stage(self.st.hwnd, rel);
+                self.mark_all();
+            }
+            UpdateState::Downloading(_) | UpdateState::Installing(_) | UpdateState::Checking => {}
+            UpdateState::UpToDate => self.notice(format!(
+                "Sivix OS {} is already the latest version.",
+                sivix_core::update::CURRENT
+            )),
+            _ => self.update_check(),
+        }
+    }
+
     fn run(&mut self, cmd: &str) {
         let shell = std::fs::read_to_string(sivix_core::shell_exe_file()).ok().map(|s| s.trim().to_string());
         match cmd {
@@ -191,6 +229,37 @@ impl App {
                 }
                 None => self.notice("Sivix OS isn't running from its usual place, so I can't find it. Start SivixOS.exe once and try again."),
             },
+            c if c.starts_with("files-look:") => {
+                if let Some(look) = sivix_core::files_look::FilesLook::from_id(&c["files-look:".len()..]) {
+                    let mut cfg = sivix_core::config::Config::load();
+                    cfg.files_look = look;
+                    cfg.save();
+                    self.notice(format!(
+                        "Files now uses the {} look. Open Files windows switch over right away.",
+                        look.label()
+                    ));
+                }
+            }
+            c if c.starts_with("drag-fx:") => {
+                if let Some(fx) = sivix_core::drag_fx::DragFx::from_id(&c["drag-fx:".len()..]) {
+                    let mut cfg = sivix_core::config::Config::load();
+                    cfg.drag_fx = fx;
+                    cfg.save();
+                    self.notice(format!(
+                        "Dragging a window now uses: {}. It applies the next time you drag one.",
+                        fx.label()
+                    ));
+                }
+            }
+            "update:check" => self.update_check(),
+            "update:install" => self.update_install(),
+            "update:notes" => {
+                let page = match &self.st.update {
+                    UpdateState::Available(r) | UpdateState::Downloading(r) | UpdateState::Installing(r) => r.page.clone(),
+                    _ => sivix_core::update::RELEASES_PAGE.to_string(),
+                };
+                sys::shell_open(&page, None);
+            }
             "mirage" => {
                 let m = sivix_core::mirage_exe_path();
                 if m.exists() {
@@ -316,10 +385,7 @@ impl App {
             Hit::Close => unsafe {
                 let _ = PostMessageW(Some(self.st.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            Hit::Quick(i) => {
-                let n = QUICK[i].0;
-                self.flip(n);
-            }
+            Hit::Update => self.update_click(),
             Hit::Card(c) => self.open_category(c),
             Hit::Row(e) => {
                 if let Some(i) = self.st.built.rows.iter().position(|&r| r == e) {

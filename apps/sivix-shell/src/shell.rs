@@ -70,6 +70,7 @@ pub struct Shell {
     owns_taskbar: bool,
     taskbar_created: u32,
     fullscreen_monitor: Option<isize>,
+    dragfx: Option<crate::dragfx::DragFxCtl>,
     status_key: Vec<&'static str>,
 }
 
@@ -158,6 +159,7 @@ impl Shell {
             owns_taskbar,
             taskbar_created: taskbar::taskbar_created_message(),
             fullscreen_monitor: None,
+            dragfx: None,
             status_key: Vec::new(),
         };
         shell.register_notifications();
@@ -217,13 +219,18 @@ impl Shell {
     }
 
     fn show_bars(&mut self) {
+        win::set_timer(self.msg, TIMER_FULLSCREEN, 700);
         let clock = locale::panel_clock(
             self.cfg.appearance.clock_show_weekday,
             self.cfg.appearance.clock_show_seconds,
         );
         for b in &mut self.bars {
             b.draw_all(&self.gpu, &self.pal, &self.state, &clock);
-            b.surf.show(false);
+            // A rebuild (display change, settings) must not bring the bar back over a fullscreen app.
+            b.fullscreen_hidden = self.fullscreen_monitor == Some(b.monitor.handle);
+            if !b.fullscreen_hidden {
+                b.surf.show(false);
+            }
             if self.owns_taskbar {
                 taskbar::appbar_reserve(
                     sys::raw(b.surf.hwnd),
@@ -282,6 +289,9 @@ impl Shell {
         if let Some(a) = &mut self.activities {
             moving |= a.step(&self.gpu, dt);
         }
+        if let Some(w) = &mut self.widgets {
+            moving |= w.step(dt);
+        }
         self.commit();
         let work = ((now_seconds() - now) * 1000.0) as f32;
         self.stats
@@ -337,7 +347,7 @@ impl Shell {
             return self.handle_activities(msg, wp, lp);
         }
         if self.widgets.as_ref().is_some_and(|w| w.surf.hwnd == h) {
-            return self.handle_widgets(msg, lp);
+            return self.handle_widgets(msg, wp, lp);
         }
         if let Some(i) = self.bars.iter().position(|b| b.surf.hwnd == h) {
             return self.handle_bar(i, msg, wp, lp);
@@ -957,18 +967,38 @@ impl Shell {
         }
     }
 
-    fn handle_widgets(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    fn handle_widgets(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let (x, y) = win::mouse_xy(lp);
         let w = self.widgets.as_mut()?;
+        let mut moved = None;
         match msg {
             WM_LBUTTONDOWN => w.on_down(x, y),
-            WM_LBUTTONUP => {
-                if let widgets::Click::FindCity = w.on_up(x, y) {
-                    let notify = self.msg;
-                    win::after(move || widgets::find_city_flow(notify));
+            WM_MOUSEMOVE => {
+                const MK_LBUTTON: usize = 1;
+                // Lost the button (focus stolen mid-drag)? Let go of the widget.
+                if wp.0 & MK_LBUTTON == 0 && w.dragging() {
+                    moved = Some(w.on_up(x, y));
+                } else if w.on_move(x, y) {
+                    self.commit();
                 }
             }
+            WM_LBUTTONUP => moved = Some(w.on_up(x, y)),
             _ => return None,
+        }
+        // Pick-up and drop are animated: wake the frame clock.
+        self.kick();
+        match moved {
+            Some(widgets::Click::FindCity) => {
+                let notify = self.msg;
+                win::after(move || widgets::find_city_flow(notify));
+            }
+            Some(widgets::Click::Moved(id, pos)) => {
+                self.cfg.widgets.positions.insert(id.to_string(), pos);
+                self.cfg.adopt_files_look();
+                self.cfg.save();
+                self.commit();
+            }
+            _ => {}
         }
         Some(LRESULT(0))
     }
@@ -1087,6 +1117,7 @@ impl Shell {
         } else {
             favs.push(id.to_string());
         }
+        self.cfg.adopt_files_look();
         self.cfg.save();
         self.refresh_dash_items();
         self.commit();
@@ -1274,6 +1305,7 @@ impl Shell {
         }
         self.cfg.dash.favorites = favs;
         self.cfg.dash.favorites_seeded = true;
+        self.cfg.adopt_files_look();
         self.cfg.save();
     }
 
@@ -1293,9 +1325,31 @@ impl Shell {
                 self.update_fullscreen();
                 self.update_dash_visibility();
             }
+            winevents::KIND_MOVE_START => self.start_drag_fx(hwnd),
+            winevents::KIND_MOVE_END => {
+                if let Some(d) = &mut self.dragfx {
+                    d.end();
+                }
+                self.update_fullscreen();
+                self.update_dash_visibility();
+            }
             _ => {}
         }
         self.commit();
+    }
+
+    /// An app window is being dragged: start the animation chosen in setup. The choice
+    /// is read from disk each time so a change made in Settings applies at once.
+    fn start_drag_fx(&mut self, hwnd: isize) {
+        let fx = Config::load().drag_fx;
+        if fx == sivix_core::drag_fx::DragFx::Off {
+            return;
+        }
+        let color = self.pal.accent;
+        let ctl = self.dragfx.get_or_insert_with(crate::dragfx::DragFxCtl::new);
+        if ctl.begin(&self.gpu, hwnd, fx, color, &self.monitors) {
+            win::set_timer(self.msg, TIMER_DRAGFX, 16);
+        }
     }
 
     fn update_fullscreen(&mut self) {
@@ -1308,6 +1362,10 @@ impl Shell {
             return;
         }
         self.fullscreen_monitor = fs;
+        log::line(&match fs {
+            Some(_) => format!("fullscreen app in front, hiding top bar: {}", sys::describe_window(fg)),
+            None => "no fullscreen app, top bar back".to_string(),
+        });
         for b in &mut self.bars {
             let hide = fs == Some(b.monitor.handle);
             if hide != b.fullscreen_hidden {
@@ -1325,6 +1383,14 @@ impl Shell {
     fn on_timer(&mut self, id: usize) {
         match id {
             TIMER_CLOCK => self.tick_clock(),
+            TIMER_FULLSCREEN => self.update_fullscreen(),
+            TIMER_DRAGFX => {
+                let live = self.dragfx.as_mut().is_some_and(|d| d.tick(&self.gpu));
+                if !live {
+                    win::kill_timer(self.msg, TIMER_DRAGFX);
+                }
+                self.commit();
+            }
             TIMER_WINDOWS => {
                 win::kill_timer(self.msg, TIMER_WINDOWS);
                 self.refresh_dash_items();

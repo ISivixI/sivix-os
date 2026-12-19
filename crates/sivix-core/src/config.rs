@@ -168,6 +168,12 @@ pub struct Config {
     pub debug: DebugCfg,
     pub experimental: Experimental,
     pub widgets: crate::widgets::WidgetsCfg,
+    /// How Sivix Files looks (chosen in setup, changeable in Settings).
+    pub files_look: crate::files_look::FilesLook,
+    /// What is drawn around an app window while it is dragged (setup / Settings).
+    pub drag_fx: crate::drag_fx::DragFx,
+    /// Mirage's "hide the dock" options have been switched off once for this install.
+    pub dock_visible_applied: bool,
 }
 
 impl Default for Config {
@@ -181,6 +187,9 @@ impl Default for Config {
             dash: DashCfg::default(),
             debug: DebugCfg::default(),
             widgets: crate::widgets::WidgetsCfg::default(),
+            files_look: crate::files_look::FilesLook::default(),
+            drag_fx: crate::drag_fx::DragFx::default(),
+            dock_visible_applied: false,
             experimental: Experimental {
                 night_light_registry_toggle: false,
                 power_overlay_scheme: true,
@@ -194,6 +203,14 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
+    /// Takes over the Files look and drag animation chosen in Settings while this copy was in memory, so a
+    /// later save from the running shell doesn't put the old look back.
+    pub fn adopt_files_look(&mut self) {
+        let on_disk = Self::load();
+        self.files_look = on_disk.files_look;
+        self.drag_fx = on_disk.drag_fx;
+    }
+
     pub fn load() -> Self {
         let path = config_path();
         // One-time move from the "Adwin" preview builds. This matters: that config may

@@ -12,6 +12,7 @@ use windows::core::{w, BOOL, HSTRING, PCSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -39,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHQueryUserNotificationState, ShellExecuteW, APPBARDATA,
-    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -277,6 +278,48 @@ pub fn process_exe(pid: u32) -> String {
     out
 }
 
+/// The visible frame of a window in physical screen pixels, without the invisible
+/// resize borders and shadow that `GetWindowRect` includes on Windows 10/11.
+pub fn window_frame_rect(h: Hwnd) -> Option<[i32; 4]> {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd(h),
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if ok && r.right > r.left && r.bottom > r.top {
+        return Some([r.left, r.top, r.right, r.bottom]);
+    }
+    unsafe {
+        GetWindowRect(hwnd(h), &mut r).ok()?;
+    }
+    (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+}
+
+/// Makes a window ignore the mouse completely: clicks go to whatever is underneath,
+/// in any process. Needed for effects drawn on top of other apps.
+pub fn make_click_through(h: Hwnd) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
+    let wh = hwnd(h);
+    unsafe {
+        let cur = GetWindowLongPtrW(wh, GWL_EXSTYLE) as u32;
+        let want = cur | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+        if want != cur {
+            SetWindowLongPtrW(wh, GWL_EXSTYLE, want as isize);
+        }
+        let _ = SetLayeredWindowAttributes(wh, Default::default(), 255, LWA_ALPHA);
+    }
+}
+
+/// True while the left mouse button is held down.
+pub fn left_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
+}
+
 pub fn window_pid(h: Hwnd) -> u32 {
     let mut pid = 0u32;
     unsafe {
@@ -389,6 +432,12 @@ pub fn fullscreen_app_running() -> bool {
     }
 }
 
+/// Windows' broader "a full-screen app is in front" answer. Only trusted together with a
+/// window that covers its monitor (it can say "busy" for other reasons).
+pub fn user_busy() -> bool {
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_BUSY) }
+}
+
 /// A normal app window (the kind Alt+Tab shows), not an overlay or tool window.
 pub fn is_real_app_window(h: Hwnd) -> bool {
     h != 0 && is_app_window(hwnd(h))
@@ -474,8 +523,11 @@ pub fn is_fullscreen(h: Hwnd) -> bool {
     }
     unsafe {
         // An ordinary maximized window (with a title bar) overhangs the screen too; that isn't fullscreen.
+        // Apps that keep their title bar even in fullscreen (Store apps) are told apart by
+        // Windows' own "full-screen app" answer.
         let style = GetWindowLongPtrW(wh, GWL_STYLE) as u32;
-        if IsZoomed(wh).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
+        let captioned_max = IsZoomed(wh).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0;
+        if captioned_max && !user_busy() {
             return false;
         }
         let mut r = RECT::default();
@@ -491,7 +543,7 @@ pub fn is_fullscreen(h: Hwnd) -> bool {
             return false;
         }
         let m = mi.rcMonitor;
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2
     }
 }
 
@@ -1112,6 +1164,16 @@ pub fn acquire_single_instance() -> bool {
 }
 
 /// Asks another running Mirage to close (it restores the taskbar and saves first).
+/// Path of the program that owns the (other process's) top-level window titled `title`.
+pub fn exe_of_window_titled(title: &str) -> Option<String> {
+    let me = own_pid();
+    all_top_level().into_iter().map(raw).find_map(|h| {
+        (window_pid(h) != me && window_title(h) == title)
+            .then(|| process_exe(window_pid(h)))
+            .filter(|e| !e.is_empty())
+    })
+}
+
 pub fn close_other_instance(dock_title: &str) {
     let me = own_pid();
     for h in all_top_level() {

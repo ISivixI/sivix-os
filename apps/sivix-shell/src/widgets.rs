@@ -21,6 +21,7 @@ use sivix_platform::monitors::MonitorInfo;
 use sivix_platform::pcinfo::{self, CpuSampler, MediaKey};
 use sivix_platform::{locale, sys as sys_open};
 use sivix_theme::metrics as m;
+use sivix_theme::motion::Animated;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -52,7 +53,22 @@ pub enum Click {
     None,
     /// The weather has no city yet: ask to find it.
     FindCity,
+    /// A widget was dragged somewhere new: (kind id, top-left in logical px). Save it.
+    Moved(&'static str, [f32; 2]),
 }
+
+/// A press on a widget that may turn into a drag.
+struct Drag {
+    idx: usize,
+    /// Where inside the widget it was grabbed (logical px).
+    grab: (f32, f32),
+    /// Where the pointer went down (physical px), to tell a click from a drag.
+    down: (i32, i32),
+    moved: bool,
+}
+
+/// Pointer travel (physical px) before a press becomes a drag.
+const DRAG_SLOP: i32 = 5;
 
 pub struct Widgets {
     pub surf: Surface,
@@ -63,7 +79,13 @@ pub struct Widgets {
     cpu: CpuSampler,
     shared: Arc<Shared>,
     ticks: u32,
-    pressed: Option<usize>,
+    drag: Option<Drag>,
+    /// 0 -> 1 while a widget is held: it grows a little and turns slightly see-through,
+    /// then settles back when dropped. `lift_idx` is the widget it applies to.
+    lift: Animated,
+    lift_idx: Option<usize>,
+    /// Logical size of the monitor the widgets sit on.
+    screen: (f32, f32),
 }
 
 impl Widgets {
@@ -83,26 +105,16 @@ impl Widgets {
         );
         let placed = w::layout(&cfg, mw, mh, m::PANEL_HEIGHT, DOCK_ROOM);
         let mut items = Vec::new();
-        let mut region = Vec::new();
         for pl in placed {
             let layer = child(gpu, &surf.target.root);
             let mut layer = layer;
             layer.set_offset((pl.x - PAD) * s, (pl.y - PAD) * s);
-            // A little room around each card so the edge of its shadow shows.
-            let g = 8.0;
-            region.push([
-                ((pl.x - g) * s).max(0.0) as i32,
-                ((pl.y - g) * s).max(0.0) as i32,
-                ((pl.x + pl.w + g) * s).ceil() as i32,
-                ((pl.y + pl.h + g) * s).ceil() as i32,
-            ]);
             items.push(Item {
                 placed: pl,
                 layer,
                 key: String::new(),
             });
         }
-        surf.set_hit_region(&region);
         let fahrenheit = cfg.fahrenheit.unwrap_or_else(pcinfo::uses_us_units);
         let shared = Arc::new(Shared::default());
         if cfg.has(WidgetKind::Weather) {
@@ -121,8 +133,12 @@ impl Widgets {
             cpu: CpuSampler::default(),
             shared,
             ticks: 0,
-            pressed: None,
+            drag: None,
+            lift: Animated::spring(0.0, 260.0),
+            lift_idx: None,
+            screen: (mw, mh),
         };
+        me.set_region();
         me.read_all();
         me.draw(gpu, true);
         me.surf.show(false);
@@ -248,13 +264,130 @@ impl Widgets {
         })
     }
 
-    pub fn on_down(&mut self, x: i32, y: i32) {
-        self.pressed = self.hit(x, y);
+    /// Only the widgets (and a little room for their shadows) are drawn and clickable.
+    fn set_region(&self) {
+        // While one is lifted it is bigger, so its shadow needs more room.
+        let lifted = self.lift_idx.map_or(0.0, |_| self.lift.value().max(0.0));
+        let (s, g) = (self.scale, 8.0 + 26.0 * lifted);
+        let region: Vec<[i32; 4]> = self
+            .items
+            .iter()
+            .map(|it| {
+                let p = &it.placed;
+                [
+                    ((p.x - g) * s).max(0.0) as i32,
+                    ((p.y - g) * s).max(0.0) as i32,
+                    ((p.x + p.w + g) * s).ceil() as i32,
+                    ((p.y + p.h + g) * s).ceil() as i32,
+                ]
+            })
+            .collect();
+        self.surf.set_hit_region(&region);
     }
 
-    /// A click that went down and up on the same widget.
+    /// Advances the pick-up and drop animation by `dt` seconds. True while it moves.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let Some(idx) = self.lift_idx else {
+            return false;
+        };
+        let moving = self.lift.step(dt);
+        let v = self.lift.value();
+        let s = self.scale;
+        let p = self.items[idx].placed;
+        let k = 1.0 + 0.05 * v;
+        let (cx, cy) = ((p.w + PAD * 2.0) * s / 2.0, (p.h + PAD * 2.0) * s / 2.0);
+        let it = &mut self.items[idx];
+        it.layer.set_scale(k, k, cx, cy);
+        it.layer.set_opacity((1.0 - 0.12 * v).clamp(0.0, 1.0));
+        self.set_region();
+        if !moving && self.lift.target() == 0.0 {
+            self.lift_idx = None;
+            self.set_region();
+        }
+        moving
+    }
+
+    /// True while a widget is being dragged.
+    pub fn dragging(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.moved)
+    }
+
+    pub fn on_down(&mut self, x: i32, y: i32) {
+        self.drag = self.hit(x, y).map(|idx| {
+            let p = &self.items[idx].placed;
+            let (lx, ly) = (x as f32 / self.scale, y as f32 / self.scale);
+            Drag {
+                idx,
+                grab: (lx - p.x, ly - p.y),
+                down: (x, y),
+                moved: false,
+            }
+        });
+        if self.drag.is_some() {
+            // Keep getting mouse moves when the pointer runs ahead of the widget.
+            unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.surf.hwnd);
+            }
+        }
+    }
+
+    /// The pointer moved with the button down: drag the widget. Returns true if
+    /// something on screen changed (so the caller commits).
+    pub fn on_move(&mut self, x: i32, y: i32) -> bool {
+        let Some(d) = self.drag.as_mut() else {
+            return false;
+        };
+        if !d.moved {
+            if (x - d.down.0).abs().max((y - d.down.1).abs()) < DRAG_SLOP {
+                return false;
+            }
+            d.moved = true;
+            // Lift it a little so it is clear what is being held.
+            self.lift_idx = Some(d.idx);
+            self.lift.set_target(1.0);
+        }
+        let (gx, gy) = d.grab;
+        let idx = d.idx;
+        let s = self.scale;
+        let p = self.items[idx].placed;
+        let (nx, ny) = w::clamp_pos(
+            x as f32 / s - gx,
+            y as f32 / s - gy,
+            p.w,
+            p.h,
+            self.screen.0,
+            self.screen.1,
+            m::PANEL_HEIGHT,
+        );
+        if (nx, ny) == (p.x, p.y) {
+            return false;
+        }
+        let it = &mut self.items[idx];
+        it.placed.x = nx;
+        it.placed.y = ny;
+        it.layer.set_offset((nx - PAD) * s, (ny - PAD) * s);
+        self.set_region();
+        true
+    }
+
+    /// The button came up. Ends a drag, or counts as a click if it never moved.
     pub fn on_up(&mut self, x: i32, y: i32) -> Click {
-        let down = self.pressed.take();
+        let drag = self.drag.take();
+        if drag.is_some() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+        }
+        if let Some(d) = &drag {
+            if d.moved {
+                // Put it down: it settles back to its normal size.
+                self.lift.set_target(0.0);
+                let p = self.items[d.idx].placed;
+                self.cfg.positions.insert(p.kind.id().to_string(), [p.x, p.y]);
+                return Click::Moved(p.kind.id(), [p.x, p.y]);
+            }
+        }
+        let down = drag.map(|d| d.idx);
         let Some(i) = self.hit(x, y) else {
             return Click::None;
         };

@@ -121,52 +121,26 @@ mod tests {
                 assert!(seen.insert(n), "{n:?} is listed twice");
             }
         }
-        for n in [
-            Native::WiFi,
-            Native::Bluetooth,
-            Native::DarkStyle,
-            Native::Transparency,
-            Native::Notifications,
-            Native::GameMode,
-        ] {
-            assert!(seen.contains(&n), "{n:?} (a home tile) has no page");
-        }
     }
 
     #[test]
-    fn registry_and_api_switches_match_the_table_exactly() {
-        use switches::{reg_switch, API_SWITCHES, REG_SWITCHES};
-        let mut reg_used = std::collections::HashSet::new();
-        let mut api_used = std::collections::HashSet::new();
-        for e in ENTRIES {
-            match e.action {
-                Action::Switch(Native::Reg(id)) => {
-                    assert!(reg_switch(id).is_some(), "no registry switch '{id}'");
-                    reg_used.insert(id);
-                }
-                Action::Switch(Native::Api(id)) => {
-                    assert!(API_SWITCHES.contains(&id), "no API switch '{id}'");
-                    api_used.insert(id);
-                }
-                _ => {}
-            }
-        }
-        for s in REG_SWITCHES {
-            assert!(reg_used.contains(s.id), "'{}' has no page", s.id);
-        }
-        for id in API_SWITCHES {
-            assert!(api_used.contains(id), "'{id}' has no page");
-        }
+    fn only_sivix_pages_are_listed() {
+        let ids: Vec<&str> = CATEGORIES.iter().map(|c| c.id).collect();
+        assert_eq!(ids, ["updates", "sivix", "widgets", "windows", "files", "dock"]);
+        // The one door back to Windows' own Settings.
+        let outside = ENTRIES.iter().filter(|e| matches!(e.action, Action::Uri(_))).count();
+        assert_eq!(outside, 1);
     }
 
     #[test]
-    fn many_pages_are_native() {
-        let n = ENTRIES.iter().filter(|e| matches!(e.action, Action::Switch(_) | Action::Slider(_))).count();
-        assert!(n >= 70, "only {n} native pages");
-    }
-
-    #[test]
-    fn catalog_is_big() {
-        assert!(ENTRIES.len() >= 120, "only {} pages", ENTRIES.len());
+    fn the_updates_page_has_check_install_and_notes() {
+        let cmds: Vec<&str> = entries_of("updates")
+            .into_iter()
+            .filter_map(|i| match ENTRIES[i].action {
+                Action::Run(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cmds, ["update:check", "update:install", "update:notes"]);
     }
 }

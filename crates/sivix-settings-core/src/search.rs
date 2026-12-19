@@ -61,25 +61,24 @@ mod tests {
 
     #[test]
     fn title_prefix_beats_description_mentions() {
-        let r = titles("night");
-        assert_eq!(r.first().copied(), Some("Night light"));
+        let r = titles("update");
+        assert_eq!(r.first().copied(), Some("Update Sivix OS"));
     }
 
     #[test]
     fn finds_by_keyword_and_is_case_insensitive() {
-        assert!(titles("VPN").contains(&"VPN"));
-        assert!(titles("dark").contains(&"Dark style"));
+        assert!(titles("GITHUB").contains(&"Check for updates"));
+        assert!(titles("jelly").contains(&"Drag animation: Jelly wobble"));
     }
 
     #[test]
     fn all_words_must_match() {
         assert!(search("zzzz qqqq").is_empty());
-        let r = titles("wi-fi networks");
-        assert!(!r.is_empty());
+        assert!(!titles("widgets glass").is_empty());
     }
 
     #[test]
     fn category_names_match_as_a_last_resort() {
-        assert!(!search("privacy").is_empty());
+        assert!(!search("mirage").is_empty());
     }
 }

@@ -38,11 +38,13 @@ pub fn dark_style() -> bool {
     crate::sys::system_dark_mode()
 }
 
-pub fn set_dark_style(dark: bool) {
+/// Switches Windows between its dark and light look. Returns whether it took: the value is
+/// read back, and if the direct registry write didn't stick `reg.exe` is tried.
+pub fn set_dark_style(dark: bool) -> bool {
     let v: u32 = if dark { 0 } else { 1 };
     unsafe {
         for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
-            let _ = RegSetKeyValueW(
+            let r = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 &HSTRING::from(PERSONALIZE),
                 &HSTRING::from(name),
@@ -50,7 +52,41 @@ pub fn set_dark_style(dark: bool) {
                 Some(&v as *const u32 as *const c_void),
                 4,
             );
+            if r.0 != 0 {
+                sivix_core::log::line(&format!("Dark Style: writing {name} failed (error {})", r.0));
+            }
         }
+    }
+    let mut ok = dark_style() == dark;
+    if !ok {
+        for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+            run_hidden(
+                "reg.exe",
+                &[
+                    "add",
+                    &format!("HKCU\\{PERSONALIZE}"),
+                    "/v",
+                    name,
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    &v.to_string(),
+                    "/f",
+                ],
+            );
+        }
+        ok = dark_style() == dark;
+        if !ok {
+            sivix_core::log::line("Dark Style: Windows would not change its theme");
+        }
+    }
+    broadcast_theme_change();
+    ok
+}
+
+/// Tell every window the theme changed, without waiting on one that is stuck.
+fn broadcast_theme_change() {
+    unsafe {
         let _ = SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
@@ -61,6 +97,18 @@ pub fn set_dark_style(dark: bool) {
             None,
         );
     }
+}
+
+/// Runs a small system tool with no window and waits for it. True if it exited cleanly.
+fn run_hidden(exe: &str, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// The Windows accent colour (documented UISettings API), as 0xRRGGBB.
@@ -118,21 +166,41 @@ fn powrprof(name: &[u8]) -> Option<*const c_void> {
     }
 }
 
-/// Current mode. `overlay` = use the undocumented overlay API when available.
-pub fn power_mode(overlay: bool) -> Option<PowerMode> {
-    if overlay {
-        if let Some(f) = powrprof(b"PowerGetEffectiveOverlayScheme\0") {
+fn overlay_of(mode: PowerMode) -> GUID {
+    match mode {
+        PowerMode::PowerSaver => OVERLAY_EFFICIENCY,
+        PowerMode::Balanced => OVERLAY_BALANCED,
+        PowerMode::Performance => OVERLAY_PERFORMANCE,
+    }
+}
+
+fn mode_of_overlay(g: GUID) -> PowerMode {
+    if g == OVERLAY_EFFICIENCY {
+        PowerMode::PowerSaver
+    } else if g == OVERLAY_PERFORMANCE {
+        PowerMode::Performance
+    } else {
+        PowerMode::Balanced
+    }
+}
+
+/// The overlay the user picked (what Settings' Power mode box shows). The exports are
+/// `PowerGetActualOverlayScheme` and `PowerGetEffectiveOverlayScheme`; "actual" follows
+/// the user's choice at once, "effective" can lag a moment behind a change.
+fn active_overlay() -> Option<PowerMode> {
+    for name in [&b"PowerGetActualOverlayScheme\0"[..], &b"PowerGetEffectiveOverlayScheme\0"[..]] {
+        if let Some(f) = powrprof(name) {
             let f: GetOverlay = unsafe { std::mem::transmute(f) };
             let mut g = GUID::zeroed();
             if unsafe { f(&mut g) } == 0 {
-                return Some(match g {
-                    x if x == OVERLAY_EFFICIENCY => PowerMode::PowerSaver,
-                    x if x == OVERLAY_PERFORMANCE => PowerMode::Performance,
-                    _ => PowerMode::Balanced,
-                });
+                return Some(mode_of_overlay(g));
             }
         }
     }
+    None
+}
+
+fn active_plan() -> Option<PowerMode> {
     unsafe {
         let mut p: *mut GUID = std::ptr::null_mut();
         if PowerGetActiveScheme(None, &mut p).is_err() || p.is_null() {
@@ -148,26 +216,51 @@ pub fn power_mode(overlay: bool) -> Option<PowerMode> {
     }
 }
 
+/// Current mode. `overlay` = use the undocumented overlay API when available.
+pub fn power_mode(overlay: bool) -> Option<PowerMode> {
+    if overlay {
+        if let Some(m) = active_overlay() {
+            return Some(m);
+        }
+    }
+    active_plan()
+}
+
+/// Sets the mode. With `overlay` on it uses the overlay API the Windows 11 slider uses and
+/// trusts its answer (Windows applies the change a moment later); the classic power plans
+/// are only touched when that API doesn't exist, because switching plans behind the
+/// user's back is not what a "Power Mode" tile should do.
 pub fn set_power_mode(mode: PowerMode, overlay: bool) -> bool {
     if overlay {
         if let Some(f) = powrprof(b"PowerSetActiveOverlayScheme\0") {
             let f: SetOverlay = unsafe { std::mem::transmute(f) };
-            let g = match mode {
-                PowerMode::PowerSaver => OVERLAY_EFFICIENCY,
-                PowerMode::Balanced => OVERLAY_BALANCED,
-                PowerMode::Performance => OVERLAY_PERFORMANCE,
-            };
-            if unsafe { f(&g) } == 0 {
-                return true;
+            let g = overlay_of(mode);
+            let r = unsafe { f(&g) };
+            if r != 0 {
+                sivix_core::log::line(&format!("Power Mode: overlay API returned {r} for {}", mode.label()));
+                return false;
             }
+            // Give Windows up to a second to show the new mode, so the tile reads it right.
+            for _ in 0..10 {
+                if active_overlay() == Some(mode) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            sivix_core::log::line(&format!(
+                "Power Mode: asked for {}, Windows still reports {:?}",
+                mode.label(),
+                active_overlay()
+            ));
+            return true;
         }
     }
-    let g = match mode {
+    let plan = match mode {
         PowerMode::PowerSaver => PLAN_SAVER,
         PowerMode::Balanced => PLAN_BALANCED,
         PowerMode::Performance => PLAN_HIGH,
     };
-    unsafe { PowerSetActiveScheme(None, Some(&g)).is_ok() }
+    unsafe { PowerSetActiveScheme(None, Some(&plan)).is_ok() }
 }
 
 // --- Wi-Fi details -----------------------------------------------------------

@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::*;
 use crate::input::{caption_zone, TIMER_CARET};
 use crate::native::{self, WM_NATIVE};
+use crate::updater::{self, UpdateState, WM_UPDATE};
 
 const CLASS: PCWSTR = w!("SivixSettingsWindow");
 pub const WM_FRAME: u32 = WM_APP + 1;
@@ -205,6 +206,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
+        WM_UPDATE => {
+            if with_app(|a| a.on_update()).is_none() {
+                let _ = PostMessageW(Some(h), WM_UPDATE, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
         WM_COPYDATA => {
             let cd = &*(lp.0 as *const COPYDATASTRUCT);
             if cd.dwData == 0x5347 && !cd.lpData.is_null() {
@@ -357,6 +364,7 @@ pub fn run() -> windows::core::Result<()> {
             pending_high: None,
             user,
             notices: Vec::new(),
+            update: UpdateState::Checking,
         };
         let mut app = App {
             gfx: Gfx { gpu, target, clock, header, content },
@@ -381,6 +389,7 @@ pub fn run() -> windows::core::Result<()> {
             a.animate();
         });
         native::spawn_read(hwnd, native::all_natives());
+        updater::spawn_check(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

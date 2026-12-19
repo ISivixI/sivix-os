@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use sivix_core::files_look::FilesLook;
 use sivix_files_core::ops::{unique_folder_name, validate_name};
 use sivix_files_core::{parse_user_path, Dir, SortKey, TextEdit, ViewMode};
 use sivix_platform::sys::MenuItem;
@@ -61,6 +62,10 @@ impl App {
         self.st.dirty.side |= s;
         self.st.dirty.header |= hd;
         self.st.dirty.content |= c;
+        // The Glass dock lives in the status layer.
+        if matches!(h, Hit::Cmd(_)) {
+            self.st.dirty.status = true;
+        }
     }
 
     fn pos(&self, lp: LPARAM) -> (f32, f32) {
@@ -504,6 +509,15 @@ impl App {
                 }
             }
             Hit::Refresh => self.command(CMD_REFRESH),
+            Hit::Cmd(k) => self.run_cmd(k),
+            Hit::Col(key) => {
+                let at = SORTS.iter().position(|(k, _)| *k == key).unwrap_or(0) as u32;
+                if self.st.sort == key {
+                    self.command(CMD_DESC);
+                } else {
+                    self.command(CMD_SORT + at);
+                }
+            }
             Hit::ViewBtn => self.toggle_view(),
             Hit::MenuBtn => {
                 let g = self.st.geom();
@@ -572,6 +586,41 @@ impl App {
                 self.request_menu(items, x, y);
             }
             _ => {}
+        }
+    }
+
+    /// A button of the Windows command bar or the Glass dock.
+    fn run_cmd(&mut self, k: CmdKind) {
+        if !cmd_enabled(&self.st, k) {
+            return;
+        }
+        let rect = self
+            .st
+            .geom()
+            .cmds
+            .iter()
+            .find(|(_, c)| *c == k)
+            .map(|(r, _)| *r)
+            .unwrap_or_default();
+        match k {
+            CmdKind::New => self.command(CMD_NEWFOLDER),
+            CmdKind::Cut => self.command(CMD_CUT),
+            CmdKind::Copy => self.command(CMD_COPY),
+            CmdKind::Paste => self.command(CMD_PASTE),
+            CmdKind::Rename => self.command(CMD_RENAME),
+            CmdKind::Trash => self.command(CMD_TRASH),
+            CmdKind::View => self.toggle_view(),
+            CmdKind::Sort => {
+                let items = match self.sort_menu() {
+                    MenuItem::Sub { items, .. } => items,
+                    other => vec![other],
+                };
+                self.request_menu(items, rect.x, rect.y + rect.h + 4.0);
+            }
+            CmdKind::More => {
+                let items = self.main_menu();
+                self.request_menu(items, rect.x, rect.y + rect.h + 4.0);
+            }
         }
     }
 
@@ -1014,10 +1063,15 @@ impl App {
 
 // Anchors used by window.rs.
 pub fn caption_zone(st: &State, x: f32, y: f32, gpu: &sivix_compositor::Gpu) -> bool {
-    if y >= HEADER_H {
+    let top = match st.look {
+        FilesLook::Classic => HEADER_H,
+        FilesLook::Windows => WIN_TABS_H,
+        FilesLook::Glass => GL_MARGIN + GL_HEADER_H + 10.0,
+    };
+    if y >= top {
         return false;
     }
-    if x < SIDE_W {
+    if st.look == FilesLook::Classic && x < SIDE_W {
         return true;
     }
     matches!(st.hit_at(gpu, x, y), Hit::None)

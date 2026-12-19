@@ -214,6 +214,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if (wp.0 & 0xffff) != 0 {
                 // Pick up changes made elsewhere while we were in the background.
                 handle(|a| {
+                    // A look picked in Settings applies to this open window.
+                    let look = sivix_core::config::Config::load().files_look;
+                    if look != a.st.look {
+                        a.st.look = look;
+                        a.st.relayout();
+                        a.st.dirty = Dirty::all();
+                    }
                     if a.st.focus == Focus::List {
                         a.st.load_current(true);
                     }
@@ -371,12 +378,15 @@ pub fn run() -> windows::core::Result<()> {
         let mut open_anim = Animated::ease(0.0, 200.0);
         open_anim.set_target(1.0);
 
+        let look = sivix_core::config::Config::load().files_look;
+        sivix_core::log::line(&format!("files: starting with the {} look", look.label()));
         let st = State {
             hwnd,
             scale,
             pw: (client.right - client.left).max(1) as u32,
             ph: (client.bottom - client.top).max(1) as u32,
             maximized: false,
+            look,
             norm_size: prefs.size,
             places,
             drives: shellops::drives(),

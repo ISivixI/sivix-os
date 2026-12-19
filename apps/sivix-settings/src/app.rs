@@ -10,17 +10,8 @@ use sivix_theme::motion::Animated;
 use windows::Win32::Foundation::HWND;
 
 use crate::native::{self, Val, Values};
+use crate::updater::UpdateState;
 use crate::theme::*;
-
-/// The six toggles on the home screen: setting, tile label, icon.
-pub const QUICK: [(Native, &str, &str); 6] = [
-    (Native::WiFi, "Wi-Fi", "sx-wifi"),
-    (Native::Bluetooth, "Bluetooth", "bluetooth"),
-    (Native::DarkStyle, "Dark style", "sx-moon"),
-    (Native::Transparency, "Transparency", "sx-layers"),
-    (Native::Notifications, "Notifications", "sx-bell"),
-    (Native::GameMode, "Game Mode", "sx-gamepad"),
-];
 
 pub const ROW_H: f32 = 56.0;
 pub const SLIDER_W: f32 = 200.0;
@@ -40,7 +31,7 @@ pub enum Hit {
     Max,
     Close,
     Search,
-    Quick(usize),
+    Update,
     Card(usize),
     Row(usize),
     Slider(usize),
@@ -64,7 +55,8 @@ impl Dirty {
 pub enum Kind {
     Profile,
     SearchBox,
-    Quick(usize),
+    /// The update banner at the top of the home screen.
+    Update,
     Title(String),
     Card(usize),
     /// Rounded surface behind a group of rows.
@@ -119,6 +111,7 @@ pub struct State {
     pub pending_high: Option<u16>,
     pub user: String,
     pub notices: Vec<String>,
+    pub update: UpdateState,
 }
 
 pub struct App {
@@ -225,18 +218,9 @@ impl State {
             b.items.push(Item { r: Rect::new(x0, y, w, 48.0), kind: Kind::SearchBox });
             y += 48.0 + 22.0;
         }
-        let cols = if w >= 760.0 { 6 } else if w >= 480.0 { 3 } else { 2 };
-        let gap = 12.0;
-        let tw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-        for i in 0..QUICK.len() {
-            let (cx, cy) = ((i % cols) as f32, (i / cols) as f32);
-            b.items.push(Item {
-                r: Rect::new(x0 + cx * (tw + gap), y + cy * (64.0 + gap), tw, 64.0),
-                kind: Kind::Quick(i),
-            });
-        }
-        y += QUICK.len().div_ceil(cols) as f32 * (64.0 + gap) + 14.0;
-        b.items.push(Item { r: Rect::new(x0 + 4.0, y, w, 22.0), kind: Kind::Title("All settings".into()) });
+        b.items.push(Item { r: Rect::new(x0, y, w, 76.0), kind: Kind::Update });
+        y += 76.0 + 26.0;
+        b.items.push(Item { r: Rect::new(x0 + 4.0, y, w, 22.0), kind: Kind::Title("Sivix OS and its parts".into()) });
         y += 32.0;
         let ccols = (((w + 14.0) / (250.0 + 14.0)).floor() as usize).clamp(1, 4);
         let cw = (w - 14.0 * (ccols as f32 - 1.0)) / ccols as f32;
@@ -332,7 +316,7 @@ impl State {
             }
             match &it.kind {
                 Kind::SearchBox => return Hit::Search,
-                Kind::Quick(i) => return Hit::Quick(*i),
+                Kind::Update => return Hit::Update,
                 Kind::Card(i) => return Hit::Card(*i),
                 Kind::Row { entry, .. } => {
                     if let Action::Slider(_) = ENTRIES[*entry].action {
@@ -523,7 +507,7 @@ pub fn draw_content(p: &mut Painter, st: &State) {
             }
             Kind::Profile => draw_profile(p, st, r),
             Kind::SearchBox => draw_search_field(p, st, r, 14.0, r.h / 2.0, true),
-            Kind::Quick(i) => draw_quick(p, st, *i, r),
+            Kind::Update => draw_update(p, st, r),
             Kind::Card(c) => draw_card(p, st, *c, r),
             Kind::Row { entry, first, last, crumb } => {
                 draw_row(p, st, *entry, r, *first, *last, *crumb);
@@ -544,27 +528,60 @@ fn draw_profile(p: &Painter, st: &State, r: Rect) {
     let initial = st.user.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or("S".into());
     p.text(&initial, r.x, r.y + 4.0, 56.0, 56.0, 22.0, Weight::Semibold, Align::Center, Color::WHITE);
     p.text(&st.user, r.x + 72.0, r.y + 6.0, 360.0, 28.0, 18.0, Weight::Semibold, Align::Leading, text());
-    let sub = format!("Sivix OS on Windows 11 · {} categories, {} pages", CATEGORIES.len(), st.page_count());
+    let sub = format!("Sivix OS {} · {} categories, {} pages", sivix_core::update::CURRENT, CATEGORIES.len(), st.page_count());
     p.text(&sub, r.x + 72.0, r.y + 32.0, 460.0, 24.0, 13.0, Weight::Regular, Align::Leading, dim());
 }
 
-fn draw_quick(p: &Painter, st: &State, i: usize, r: Rect) {
-    let (n, label, icon) = QUICK[i];
-    let (on, status) = on_state(st, n);
-    let avail = on.is_some();
-    let bg = match on {
-        Some(true) => accent_soft(),
-        _ => surface(),
-    };
-    p.fill_rrect(r.x, r.y, r.w, r.h, 14.0, bg);
-    if avail && st.hover == Hit::Quick(i) {
+fn draw_update(p: &Painter, st: &State, r: Rect) {
+    let available = matches!(st.update, UpdateState::Available(_));
+    p.fill_rrect(r.x, r.y, r.w, r.h, 14.0, if available { accent_soft() } else { surface() });
+    if st.hover == Hit::Update && !st.update.busy() {
         p.fill_rrect(r.x, r.y, r.w, r.h, 14.0, hover());
     }
-    let tile = if on == Some(true) { accent() } else if avail { track() } else { track().with_alpha(0.5) };
-    chip(p, icon, r.x + 14.0, r.y + 15.0, 34.0, tile);
-    let label = fit(p, label, 14.0, Weight::Medium, r.w - 70.0);
-    p.text(&label, r.x + 58.0, r.y + 11.0, r.w - 62.0, 22.0, 14.0, Weight::Medium, Align::Leading, if avail { text() } else { dim() });
-    p.text(&status, r.x + 58.0, r.y + 33.0, r.w - 62.0, 20.0, 12.5, Weight::Regular, Align::Leading, dim());
+    let tile = if available { accent() } else { track() };
+    chip(p, "sx-refresh", r.x + 18.0, r.y + 18.0, 40.0, tile);
+    let title = match &st.update {
+        UpdateState::Available(rel) => format!("Sivix OS {} is available", rel.version),
+        UpdateState::Downloading(_) | UpdateState::Installing(_) => "Updating Sivix OS".to_string(),
+        _ => format!("Sivix OS {}", sivix_core::update::CURRENT),
+    };
+    let label = match &st.update {
+        UpdateState::Available(_) => "Update",
+        UpdateState::Checking => "Checking…",
+        UpdateState::Downloading(_) => "Downloading…",
+        UpdateState::Installing(_) => "Installing…",
+        _ => "Check for updates",
+    };
+    let bw = (label.chars().count() as f32 * 8.0 + 36.0).max(96.0);
+    let bx = r.x + r.w - 18.0 - bw;
+    let by = r.y + (r.h - 36.0) / 2.0;
+    let tw = (bx - (r.x + 74.0) - 16.0).max(60.0);
+    let title = fit(p, &title, 15.5, Weight::Semibold, tw);
+    p.text(&title, r.x + 74.0, r.y + 14.0, tw, 24.0, 15.5, Weight::Semibold, Align::Leading, text());
+    let line = fit(p, &st.update.line(), 13.0, Weight::Regular, tw);
+    p.text(&line, r.x + 74.0, r.y + 40.0, tw, 20.0, 13.0, Weight::Regular, Align::Leading, dim());
+    if available {
+        p.fill_rrect(bx, by, bw, 36.0, 18.0, accent());
+        p.text(label, bx, by, bw, 36.0, 13.5, Weight::Semibold, Align::Center, Color::WHITE);
+    } else {
+        p.fill_rrect(bx, by, bw, 36.0, 18.0, track());
+        let c = if st.update.busy() { dim() } else { text() };
+        p.text(label, bx, by, bw, 36.0, 13.5, Weight::Medium, Align::Center, c);
+    }
+}
+
+/// Rows on the Updates page show live text instead of their fixed description.
+fn live_desc(st: &State, cmd: &str) -> Option<String> {
+    match cmd {
+        "update:check" => Some(st.update.line()),
+        "update:install" => Some(match &st.update {
+            UpdateState::Available(r) => format!("Install version {} now. Sivix OS restarts by itself.", r.version),
+            UpdateState::UpToDate => "You're already on the latest version.".to_string(),
+            UpdateState::Downloading(_) | UpdateState::Installing(_) => st.update.line(),
+            _ => "Looks for a newer release first, then installs it.".to_string(),
+        }),
+        _ => None,
+    }
 }
 
 fn draw_card(p: &Painter, st: &State, c: usize, r: Rect) {
@@ -659,6 +676,8 @@ fn draw_row(p: &Painter, st: &State, entry: usize, r: Rect, first: bool, last: b
         if crumb {
             let ci = category(e.cat).unwrap_or(0);
             format!("{} › {}", CATEGORIES[ci].title, e.desc)
+        } else if let Action::Run(c) = e.action {
+            live_desc(st, c).unwrap_or_else(|| e.desc.to_string())
         } else {
             e.desc.to_string()
         }
@@ -740,6 +759,70 @@ impl App {
                 continue;
             }
             self.st.vals.insert(n, v);
+        }
+        self.st.dirty.header = true;
+        self.st.dirty.content = true;
+        self.flush();
+    }
+
+    /// Results of the update check or download arrived from a worker thread.
+    pub fn on_update(&mut self) {
+        use crate::updater::{self, Event};
+        use sivix_core::update::{self, CheckError};
+        for ev in updater::drain() {
+            match ev {
+                Event::Checked(r) => {
+                    // A check that finishes while a download is running must not undo it.
+                    if matches!(self.st.update, UpdateState::Downloading(_) | UpdateState::Installing(_)) {
+                        continue;
+                    }
+                    self.st.update = match r {
+                        Ok(rel) if update::is_newer(&rel.version, update::CURRENT) => {
+                            sivix_core::log::line(&format!("update: {} is available (this is {})", rel.tag, update::CURRENT));
+                            UpdateState::Available(rel)
+                        }
+                        Ok(_) => UpdateState::UpToDate,
+                        Err(CheckError::NoRelease) => UpdateState::NoRelease,
+                        Err(e) => {
+                            sivix_core::log::line(&format!("update: check failed: {}", e.text()));
+                            UpdateState::Failed(e.text())
+                        }
+                    };
+                }
+                Event::Staged(r) => {
+                    let UpdateState::Downloading(rel) = self.st.update.clone() else {
+                        continue;
+                    };
+                    match r {
+                        Ok(new_exe) => {
+                            let installed = std::fs::read_to_string(sivix_core::shell_exe_file())
+                                .ok()
+                                .map(|s| std::path::PathBuf::from(s.trim()))
+                                .filter(|p| p.exists());
+                            match installed {
+                                Some(installed) if updater::launch_apply(&new_exe, &installed) => {
+                                    self.st.update = UpdateState::Installing(rel);
+                                    unsafe {
+                                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                            Some(self.st.hwnd),
+                                            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                                            windows::Win32::Foundation::WPARAM(0),
+                                            windows::Win32::Foundation::LPARAM(0),
+                                        );
+                                    }
+                                }
+                                Some(_) => self.st.update = UpdateState::Failed("the new version couldn't be started".into()),
+                                None => {
+                                    self.st.update = UpdateState::Failed(
+                                        "Sivix OS isn't running from its usual place. Start SivixOS.exe once and try again".into(),
+                                    )
+                                }
+                            }
+                        }
+                        Err(e) => self.st.update = UpdateState::Failed(e),
+                    }
+                }
+            }
         }
         self.st.dirty.header = true;
         self.st.dirty.content = true;

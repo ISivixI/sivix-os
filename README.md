@@ -16,6 +16,7 @@ A separate app (`apps/sivix-files` → `SivixFiles.exe`, about 1 MB) that ships 
 - **Remembers your choices** (`%APPDATA%\SivixFiles\settings.txt`): sort key and direction, grid or list, hidden files, and the window's size and maximized state. A **Refresh** button sits next to the path bar (F5 too).
 - Right-click menus, sort by name, modified, size or type, a Properties dialog from Windows, mouse back/forward buttons.
 - Only one window: opening it again (from the dock, or `SivixFiles.exe C:\some\folder`) brings the open one forward.
+- **Three looks, one app.** *Classic* (the default), *Windows style* (a tab strip, address bar, command bar with New, cut, copy, paste, rename and delete, a nav pane and a details list with sortable column headings) and *Glass* (a floating frosted sidebar, translucent tiles and a floating dock). Setup asks which one on its "How should Files look?" page; Settings → Sivix Files changes it any time, and an open Files window switches the next time it is activated. The choice is `files_look` in `%APPDATA%\SivixOS\config.json`. Glass draws its own gradient backdrop rather than using the system blur.
 - **Dock:** the first time Sivix OS starts after setup it swaps Mirage's *File Explorer* favourite for *Files*, once, while Mirage is briefly stopped (the original is saved as `config.json.before-sivixos`). If you pin File Explorer again later it is left alone.
 
 Not included yet: drag and drop, tabs, rubber-band selection, zip handling, tags. It does not watch folders live; it refreshes when you switch back to the window, after your own changes, and on F5.
@@ -24,15 +25,14 @@ Not included yet: drag and drop, tabs, rubber-band selection, zip handling, tags
 
 A separate app (`apps/sivix-settings` → `SivixSettings.exe`, about 1 MB) that ships inside `SivixOS.exe` and is unpacked to `%LOCALAPPDATA%\SivixOS\SivixSettings.exe`, like Files. The catalog and search live in `crates/sivix-settings-core` (no Windows calls, unit-tested).
 
-- **Home:** your name, a search box, six live toggles (Wi-Fi, Bluetooth, Dark style, Transparency, Notifications, Game Mode) and a card for each of 12 categories.
-- **Pages:** about 150 settings pages across System, Bluetooth & devices, Network & internet, Personalization, Apps, Accounts, Time & language, Gaming, Accessibility, Privacy & security, Windows Update and a Sivix desktop category.
-- **What is native and what is a link:** about 80 settings are changed inside Sivix Settings itself, with no trip to Windows: brightness and volume, Wi-Fi and Bluetooth, dark style and transparency, notification options, Snap, Storage Sense, Start and lock-screen suggestions, File Explorer view options, Search, Game Bar, animation effects, mouse button swap, and the main switch of each app permission (camera, microphone, location, contacts, files and more). They use documented APIs and per-user registry values; no administrator rights. Every other page (about 90) still opens Windows' own `ms-settings:` page and is marked with an arrow-out icon, so nothing Windows can do is missing, but those pages look like Windows.
-- **App permissions** are the *main* switch of each page. Switching one off blocks every app; the per-app list underneath still lives in Windows Settings.
+- **Only Sivix OS and its parts.** Six categories: *Updates*, *Sivix OS* (welcome tour, speed and cleanup, restore the Windows taskbar), *Desktop widgets*, *Windows & motion* (the four drag animations), *Sivix Files* (the three looks, file extensions, hidden files) and *Dock (Mirage)*. Windows' own settings are no longer duplicated here; one row, *Sivix OS → More → Windows Settings*, opens them.
+- **Home:** your name, a search box, an update banner and a card for each category.
+- **Updates:** the banner and the *Updates* page check the latest release of `ISivixI/sivix-os` on GitHub when Settings opens. When a newer version exists the banner says so and its button reads *Update*. One click downloads `SivixOS.zip`, checks its SHA-256 against the checksum GitHub lists for the file, unpacks `SivixOS.exe`, stops the running Sivix OS, replaces the installed `SivixOS.exe` with it and starts it again; the new copy unpacks its own Files, Settings and Mirage. It only ever *reads* from GitHub (the API's "latest release" and that release's download) and uses Windows' own `curl.exe` and `tar.exe`. Releases must be tagged with a higher version than the installed one (the version is the workspace `version` in `Cargo.toml`, currently 0.2.0) and carry an asset named `SivixOS.zip`.
 - **Search:** just start typing, or Ctrl+K. Every word must match a title, description, keyword or category; title matches rank first; Up/Down/Enter open a result. Esc or Alt+← goes back.
-- Only one window: `SivixSettings.exe network` (a category id) or `SivixSettings.exe search:vpn` brings the open one forward on that page.
+- Only one window: `SivixSettings.exe updates` (a category id) or `SivixSettings.exe search:glass` brings the open one forward on that page.
 - **Dock:** the first time Sivix OS starts it swaps Mirage's *Settings* favourite for Sivix Settings (or adds it after Files if Windows Settings isn't pinned), in the same one-off edit as Files.
 
-Not included yet: native pages for the remaining `ms-settings:` links (Display layout and scaling, Sound devices, Wi-Fi networks, installed Apps, Accounts, Windows Update, …), sliders for mouse speed and power timeouts, per-category search scopes, and a light theme.
+Not included: general Windows settings (display, network, accounts, privacy and so on); use Windows Settings for those.
 
 ## Speed and cleanup
 
@@ -41,7 +41,7 @@ A step in the setup (**Speed**, between Taskbar and Summary): *Light*, *Balanced
 - The code is `crates/sivix-debloat` (catalog, plan and journal, unit-tested on any host) plus a Windows-only executor. Apps are removed per package for you and, from the elevated half, from the image for new accounts. Settings are per-user registry values, services are set to Manual or Disabled, tasks are disabled.
 - **One UAC prompt.** The admin half runs as `SivixOS.exe --debloat-apply-admin <preset> <ssd>`. It rebuilds the plan from its own catalog (it never reads a plan file) and only touches catalog items.
 - **Always left alone:** Windows Update, Defender, the Microsoft Store, Photos, Calculator, Notepad, Edge itself, and all your drivers.
-- **Undo:** Settings → Sivix desktop → *Undo changes* (or `SivixOS.exe --debloat-undo`) puts back every registry value, service and task from the journals (`%APPDATA%\SivixOS\debloat-user.json` and `%ProgramData%\SivixOS\debloat-admin.json`). **Removed apps and cleared temp files cannot be undone here**; apps can be reinstalled from the Store.
+- **Undo:** Settings → Sivix OS → *Undo changes* (or `SivixOS.exe --debloat-undo`) puts back every registry value, service and task from the journals (`%APPDATA%\SivixOS\debloat-user.json` and `%ProgramData%\SivixOS\debloat-admin.json`). **Removed apps and cleared temp files cannot be undone here**; apps can be reinstalled from the Store.
 - A **restore point** is made first if System Protection is on. If it is off, the report says so and Sivix OS does not switch it on for you.
 - OneDrive is only uninstalled if your Documents, Desktop and Downloads are not inside it. SysMain and Search indexing are only changed on SSDs.
 
@@ -66,7 +66,9 @@ More screenshots are welcome in `docs/images/`.
 
 ## Desktop widgets
 
-Optional, off unless you pick them in setup (a *Widgets* step after Speed) or in Settings → Sivix desktop → Widgets. Six widgets sit on the wallpaper of your main monitor, under every window: **clock**, **weather**, **now playing**, **calendar**, **This PC** (CPU, memory, disk C:) and a **note**. Choose one of four looks: **Liquid glass**, **Solid**, **Light frosted** or **Minimal**.
+Hold the left mouse button on a widget and drag to move it. Positions are remembered; Settings → Desktop widgets → "Reset widget positions" puts them back.
+
+Optional, off unless you pick them in setup (a *Widgets* step after Speed) or in Settings → Desktop widgets. Six widgets sit on the wallpaper of your main monitor, under every window: **clock**, **weather**, **now playing**, **calendar**, **This PC** (CPU, memory, disk C:) and a **note**. Choose one of four looks: **Liquid glass**, **Solid**, **Light frosted** or **Minimal**.
 
 - Clicking: the clock opens Windows Clock, This PC opens Task Manager, the note opens `%APPDATA%\SivixOS\note.txt` in Notepad (the first four lines show), the media buttons press your keyboard's media keys, a click on the weather refreshes it.
 - **Weather** needs the internet and a city. Settings → Widgets → *Weather: find my city* (or a click on the weather card) asks first, then looks your city up from your IP address with ipapi.co, which sees your IP address. After that the forecast comes from Open-Meteo every 20 minutes. Both requests go through the `curl.exe` that ships with Windows 11. Fahrenheit or Celsius follows your region (`widgets.fahrenheit` in `config.json` overrides it, `widgets.city` sets the city by hand).
@@ -121,3 +123,5 @@ Log: `%LOCALAPPDATA%\SivixOS\sivix.log`.
 - Adwaita symbolic icons: adwaita-icon-theme, CC-BY-SA 3.0 / LGPL-3.0 (`crates/sivix-compositor/src/icons/COPYING*`).
 - Adwaita Sans: SIL Open Font License (`assets/fonts/AdwaitaSans-LICENSE.txt`).
 - GNOME is a trademark of the GNOME Foundation. Sivix OS is not affiliated with the GNOME project.
+
+- **Window drag animations.** Pick one in setup (or Settings, under Windows): Lift and glow, Ghost trail, Jelly wobble, Pulse and underglow, or none. A click-through overlay draws around the dragged window, so it works on every app.

@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, PostMessageW, CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS,
 };
 
@@ -20,6 +20,8 @@ use crate::sys::{raw, Hwnd};
 pub const KIND_WINDOWS: usize = 1; // a top-level window appeared/disappeared/cloaked
 pub const KIND_FOREGROUND: usize = 2;
 pub const KIND_GEOMETRY: usize = 3; // foreground window moved/resized/minimized/restored
+pub const KIND_MOVE_START: usize = 4; // the user started dragging/resizing a window
+pub const KIND_MOVE_END: usize = 5; // ...and let go
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -40,9 +42,9 @@ unsafe extern "system" fn on_event(
     }
     let kind = match event {
         EVENT_SYSTEM_FOREGROUND => KIND_FOREGROUND,
-        EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => {
-            KIND_GEOMETRY
-        }
+        EVENT_SYSTEM_MOVESIZESTART => KIND_MOVE_START,
+        EVENT_SYSTEM_MOVESIZEEND => KIND_MOVE_END,
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => KIND_GEOMETRY,
         EVENT_OBJECT_LOCATIONCHANGE => {
             if raw(hwnd) != WATCHED.load(Ordering::Relaxed) {
                 return;
@@ -80,7 +82,7 @@ impl Hooks {
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND), // adjacent: start, end
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), // DESTROY, SHOW, HIDE are adjacent
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),

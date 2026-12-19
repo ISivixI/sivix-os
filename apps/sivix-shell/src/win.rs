@@ -45,6 +45,10 @@ pub const TIMER_OVERLAY: usize = 4;
 pub const TIMER_DASH: usize = 5;
 pub const TIMER_CORNER: usize = 6;
 pub const TIMER_WIDGETS: usize = 7;
+/// Re-checks whether an app is fullscreen, in case a window event was missed.
+pub const TIMER_FULLSCREEN: usize = 8;
+/// Drives the glow/trail drawn around a dragged app window.
+pub const TIMER_DRAGFX: usize = 9;
 
 const CLASS: PCWSTR = w!("SivixShellSurface");
 
@@ -132,6 +136,9 @@ pub enum Kind {
     /// Desktop widgets: not topmost, never takes focus; sits just above the wallpaper
     /// and below every app window.
     Desktop,
+    /// Effects drawn over other apps: topmost, never takes focus, and the mouse passes
+    /// straight through to whatever is underneath.
+    ClickThrough,
 }
 
 /// The window the wallpaper and desktop icons live in. A widget placed right above it
@@ -168,6 +175,11 @@ impl Surface {
             if kind != Kind::Activating {
                 ex |= WS_EX_NOACTIVATE;
             }
+            if kind == Kind::ClickThrough {
+                // Must be set when the window is created: DirectComposition ties the
+                // window's content to its styles from the start.
+                ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            }
             let hwnd = CreateWindowExW(
                 ex,
                 CLASS,
@@ -182,6 +194,14 @@ impl Surface {
                 GetModuleHandleW(None).ok().map(|m| m.into()),
                 None,
             )?;
+            if kind == Kind::ClickThrough {
+                let _ = SetLayeredWindowAttributes(
+                    hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    255,
+                    LWA_ALPHA,
+                );
+            }
             sys::style_overlay_window(sys::raw(hwnd), kind != Kind::Activating);
             // DWM's own show/hide window animations would fight ours.
             let on: i32 = 1;

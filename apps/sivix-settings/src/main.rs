@@ -6,6 +6,7 @@ mod app;
 mod input;
 mod native;
 mod theme;
+mod updater;
 mod window;
 
 fn main() {

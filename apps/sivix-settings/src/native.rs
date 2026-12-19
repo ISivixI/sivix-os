@@ -249,7 +249,7 @@ pub fn read(n: Native) -> Option<Val> {
 pub fn write(n: Native, v: Val) {
     use sivix_platform::{quick, system};
     match (n, v) {
-        (Native::DarkStyle, Val::On(on)) => quick::set_dark_style(on),
+        (Native::DarkStyle, Val::On(on)) => { quick::set_dark_style(on); }
         (Native::WiFi, Val::On(on)) => system::set_radio(system::RadioKindSimple::WiFi, on),
         (Native::Bluetooth, Val::On(on)) => system::set_radio(system::RadioKindSimple::Bluetooth, on),
         (Native::Volume, Val::Level(l)) => system::set_volume(l),
@@ -336,12 +336,6 @@ pub fn all_natives() -> Vec<Native> {
             if !v.contains(&n) {
                 v.push(n);
             }
-        }
-    }
-    // The home tiles that have no catalog page of their own are still read at start-up.
-    for n in [Native::WiFi, Native::Bluetooth, Native::DarkStyle, Native::Transparency, Native::Notifications, Native::GameMode] {
-        if !v.contains(&n) {
-            v.push(n);
         }
     }
     v

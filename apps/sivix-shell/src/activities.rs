@@ -26,6 +26,10 @@ use crate::win::{Kind, Surface};
 
 const SEARCH_W: f32 = 560.0;
 const SEARCH_H: f32 = 46.0;
+/// Room around the search pill in its own layer, for the focus ring and ripple.
+const SEARCH_PAD: f32 = 34.0;
+/// Blink period of the caret, seconds per half cycle.
+const BLINK: f32 = 0.53;
 const SIDE: f32 = 64.0;
 const TOP: f32 = 104.0;
 const BOTTOM: f32 = 150.0;
@@ -94,6 +98,9 @@ pub struct Activities {
     root: Layer,
     scrim: Layer,
     content: Layer,
+    /// The search pill lives in its own layer so its intro animation and blinking caret
+    /// don't repaint every window thumbnail.
+    search: Layer,
     s: State,
 }
 
@@ -108,6 +115,12 @@ struct State {
     scroll_target: f32,
     mode: Mode,
     query: String,
+    /// 0 -> 1 when the overview opens: the search pill slides in, widens and lights up.
+    intro: Animated,
+    blink: f32,
+    blink_on: bool,
+    search_dirty: bool,
+    down_in_search: bool,
     high_surrogate: Option<u16>,
     windows: Vec<WinCard>,
     apps: Vec<AppTile>,
@@ -135,11 +148,13 @@ impl Activities {
         root.set_group_opacity(true);
         let scrim = child(gpu, &root);
         let content = child(gpu, &root);
+        let search = child(gpu, &root);
         Ok(Self {
             surf,
             root,
             scrim,
             content,
+            search,
             s: State {
                 scale: 1.0,
                 lw: 1.0,
@@ -150,6 +165,11 @@ impl Activities {
                 scroll_target: 0.0,
                 mode: Mode::Windows,
                 query: String::new(),
+                intro: Animated::ease(0.0, 620.0),
+                blink: 0.0,
+                blink_on: true,
+                search_dirty: true,
+                down_in_search: false,
                 high_surrogate: None,
                 windows: Vec::new(),
                 apps: Vec::new(),
@@ -202,6 +222,12 @@ impl Activities {
         s.accent = pal.accent;
         s.dark = pal.dark;
         s.query.clear();
+        s.intro.snap(0.0);
+        s.intro.set_target(1.0);
+        s.blink = 0.0;
+        s.blink_on = true;
+        s.search_dirty = true;
+        s.down_in_search = false;
         s.high_surrogate = None;
         s.mode = Mode::Windows;
         s.windows = windows;
@@ -226,6 +252,7 @@ impl Activities {
         });
         self.s.dirty = true;
         self.repaint(gpu);
+        self.repaint_search(gpu);
         if !self.s.open {
             self.s.t.snap(0.0);
             self.apply(0.0);
@@ -316,6 +343,23 @@ impl Activities {
             .set_scale(k, k, self.s.lw * sc / 2.0, self.s.lh * sc / 2.0);
     }
 
+    fn repaint_search(&mut self, gpu: &Gpu) {
+        if !self.s.search_dirty {
+            return;
+        }
+        self.s.search_dirty = false;
+        let sc = self.s.scale;
+        let sr = self.s.search_rect();
+        let (pw, ph) = (
+            ((sr.w + SEARCH_PAD * 2.0) * sc).ceil() as u32,
+            ((sr.h + SEARCH_PAD * 2.0) * sc).ceil() as u32,
+        );
+        self.search
+            .set_offset((sr.x - SEARCH_PAD) * sc, (sr.y - SEARCH_PAD) * sc);
+        let st = &self.s;
+        let _ = self.search.draw(gpu, pw, ph, sc, |p| paint_search(p, st));
+    }
+
     fn repaint(&mut self, gpu: &Gpu) {
         if !self.s.dirty {
             return;
@@ -342,7 +386,22 @@ impl Activities {
             self.s.layout();
             self.s.dirty = true;
         }
+        if self.s.intro.step(dt) {
+            moving = true;
+            self.s.search_dirty = true;
+        }
+        if self.s.open {
+            // The caret blinks for as long as the overview is up.
+            self.s.blink += dt.min(0.1);
+            let on = ((self.s.blink / BLINK) as u32).is_multiple_of(2);
+            if on != self.s.blink_on {
+                self.s.blink_on = on;
+                self.s.search_dirty = true;
+            }
+            moving = true;
+        }
         self.repaint(gpu);
+        self.repaint_search(gpu);
         if !moving && !self.s.open && self.surf.visible() {
             let ours = sys::foreground() == sys::raw(self.surf.hwnd);
             self.surf.hide();
@@ -379,13 +438,23 @@ impl Activities {
     }
 
     pub fn on_down(&mut self, x: i32, y: i32) {
-        self.s.pressed = self.s.hit_at(x as f32 / self.s.scale, y as f32 / self.s.scale);
+        let (lx, ly) = (x as f32 / self.s.scale, y as f32 / self.s.scale);
+        self.s.pressed = self.s.hit_at(lx, ly);
+        self.s.down_in_search = self.s.in_search(lx, ly);
     }
 
     pub fn on_up(&mut self, gpu: &Gpu, x: i32, y: i32) -> Act {
         let sc = self.s.scale;
         let hit = self.s.hit_at(x as f32 / sc, y as f32 / sc);
         let down = self.s.pressed.take();
+        // A click on the search box is just "I'm typing here": keep the overview open.
+        let in_search_down = std::mem::take(&mut self.s.down_in_search);
+        if in_search_down && self.s.in_search(x as f32 / sc, y as f32 / sc) {
+            self.s.blink = 0.0;
+            self.s.blink_on = true;
+            self.s.search_dirty = true;
+            return Act::None;
+        }
         let act = match (down, hit) {
             (Some(a), Some(b)) if a == b => self.s.activate(a),
             // Clicking the empty backdrop leaves the overview.
@@ -482,6 +551,9 @@ impl State {
     }
 
     fn query_changed(&mut self) {
+        self.blink = 0.0;
+        self.blink_on = true;
+        self.search_dirty = true;
         self.scroll_target = 0.0;
         self.scroll.snap(0.0);
         self.layout();
@@ -493,6 +565,12 @@ impl State {
 
     fn toggle_rect(&self) -> Rect {
         Rect::new((self.lw - BTN) / 2.0, self.lh - BOTTOM + 40.0, BTN, BTN)
+    }
+
+    /// The search pill, with a little slack so a click on its edge counts.
+    fn in_search(&self, x: f32, y: f32) -> bool {
+        let r = self.search_rect();
+        Rect::new(r.x - 6.0, r.y - 6.0, r.w + 12.0, r.h + 12.0).contains(x, y)
     }
 
     fn search_rect(&self) -> Rect {
@@ -603,6 +681,7 @@ impl State {
             Hit::Toggle => {
                 self.mode = if self.mode == Mode::Windows { Mode::Apps } else { Mode::Windows };
                 self.query.clear();
+                self.search_dirty = true;
                 self.scroll_target = 0.0;
                 self.scroll.snap(0.0);
                 self.layout();
@@ -660,28 +739,53 @@ fn draw_icon(p: &Painter, st: &State, id: &str, x: f32, y: f32, size: f32) {
     }
 }
 
+/// The search pill, drawn in its own layer. `e` (the intro, 0..1) takes it from a small
+/// dim pill above its place to the full-width, lit, ready-to-type box, with one ripple.
+fn paint_search(p: &mut Painter, st: &State) {
+    let e = st.intro.value().clamp(0.0, 1.0);
+    let sr = st.search_rect();
+    let white = Color::WHITE;
+    let h = sr.h;
+    let w = sr.w * (0.5 + 0.5 * e);
+    let x = SEARCH_PAD + (sr.w - w) / 2.0;
+    let y = SEARCH_PAD - (1.0 - e) * 14.0;
+    let r = h / 2.0;
+    let fill = if st.query.is_empty() { 0.10 + 0.05 * e } else { 0.18 };
+    p.fill_rrect(x, y, w, h, r, white.with_alpha(fill));
+    // The ring says "this is where typing goes".
+    p.stroke_rrect(x, y, w, h, r, st.accent.with_alpha(0.9 * e), 2.0);
+    let rp = ((e - 0.3) / 0.7).clamp(0.0, 1.0);
+    if rp > 0.0 && rp < 1.0 {
+        let d = 4.0 + 26.0 * rp;
+        p.stroke_rrect(x - d, y - d, w + d * 2.0, h + d * 2.0, r + d, st.accent.with_alpha(0.5 * (1.0 - rp)), 2.0);
+    }
+    let dim = white.with_alpha(0.62 * e);
+    p.icon("system-search", x + 18.0, y + (h - 18.0) / 2.0, 18.0, dim);
+    let tx = x + 48.0;
+    let tw = (w - 70.0).max(10.0);
+    if st.query.is_empty() {
+        let slide = (1.0 - e) * 12.0;
+        if st.blink_on {
+            p.fill_rect(tx, y + 12.0, 2.0, h - 24.0, white.with_alpha(0.9 * e));
+        }
+        let hint = ((e - 0.3) / 0.7).clamp(0.0, 1.0);
+        p.text("Type to search apps", tx + 8.0 + slide, y, tw, h, 15.0, Weight::Regular, Align::Leading, white.with_alpha(0.62 * hint));
+    } else {
+        let q = ellipsize(p, &st.query, 15.0, Weight::Regular, tw - 6.0);
+        p.text(&q, tx, y, tw, h, 15.0, Weight::Regular, Align::Leading, white);
+        let (qw, _) = p.measure(&q, 15.0, Weight::Regular);
+        if st.blink_on {
+            p.fill_rect(tx + qw + 2.0, y + 12.0, 2.0, h - 24.0, st.accent);
+        }
+    }
+}
+
 fn paint(p: &mut Painter, st: &mut State) {
     // A snapshot changes its card's shape, and with it where the × is.
     if upload_pending(p, st) {
         st.layout();
     }
     let white = Color::WHITE;
-    let dim = white.with_alpha(0.62);
-
-    // Search box.
-    let sr = st.search_rect();
-    p.fill_rrect(sr.x, sr.y, sr.w, sr.h, sr.h / 2.0, white.with_alpha(if st.query.is_empty() { 0.12 } else { 0.18 }));
-    p.icon("system-search", sr.x + 18.0, sr.y + (sr.h - 18.0) / 2.0, 18.0, dim);
-    let tx = sr.x + 48.0;
-    let tw = sr.w - 70.0;
-    if st.query.is_empty() {
-        p.text("Type to search apps", tx, sr.y, tw, sr.h, 15.0, Weight::Regular, Align::Leading, dim);
-    } else {
-        let q = ellipsize(p, &st.query, 15.0, Weight::Regular, tw - 6.0);
-        p.text(&q, tx, sr.y, tw, sr.h, 15.0, Weight::Regular, Align::Leading, white);
-        let (w, _) = p.measure(&q, 15.0, Weight::Regular);
-        p.fill_rect(tx + w + 2.0, sr.y + 12.0, 2.0, sr.h - 24.0, st.accent);
-    }
 
     let area = st.area();
     match st.shown_mode() {

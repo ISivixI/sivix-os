@@ -7,7 +7,7 @@ Mirage is the only taskbar. Update both files whenever you ship a new Mirage:
     copy mirage.exe dist\mirage.exe
     (Get-FileHash mirage.exe -Algorithm SHA256).Hash.ToLower() > dist\mirage.sha256
 
-Current value: the Mirage 0.1.5 release build (mirage_6.exe, 16,425,984 bytes).
+Current value: the Mirage 0.1.8 release build (16366080 bytes).
 `dist/mirage.exe` is not in the source zip (16 MB): copy it in before building.
 
 `dist/SivixFiles.exe` is the same idea for the Sivix Files app: build `-p sivix-files`, copy

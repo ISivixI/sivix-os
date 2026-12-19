@@ -10,7 +10,7 @@ use sivix_core::log;
 use sivix_core::policy::{self, CrashHistory, Restore};
 use sivix_platform::{mirage, process, taskbar};
 
-const WATCHDOG_MUTEX: &str = "Local\\SivixOSWatchdog";
+pub(crate) const WATCHDOG_MUTEX: &str = "Local\\SivixOSWatchdog";
 
 fn now_secs() -> u64 {
     SystemTime::now()

@@ -8,6 +8,8 @@
 //! * `--quit`       — ask a running shell to quit cleanly
 //! * `--setup`      — show the setup again (restarts a running shell with the result)
 //! * `--widgets <what>`, `--widgets-city` — change the desktop widgets (used by Settings)
+//! * `--apply-update <installed SivixOS.exe>` — run by Sivix Settings from a downloaded
+//!   release: stop the running copy, replace the installed file with this one, start it
 //! * `--debloat-undo` — put back what the speed-and-cleanup step changed (asks first)
 //! * `--debloat-apply-admin <preset> <ssd>`, `--debloat-undo-admin` — the elevated halves,
 //!   started by the code above through a UAC prompt; not meant to be run by hand
@@ -21,6 +23,9 @@ mod bundled;
 mod calendar;
 mod carousel;
 mod dash;
+mod dragfx;
+mod dragfx_preview;
+mod files_preview;
 mod grab;
 mod kbhook;
 mod overlay;
@@ -49,6 +54,109 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const MIRAGE_SHA256: Option<&str> = option_env!("ADWIN_MIRAGE_SHA256");
 
 /// Sivix Settings runs `SivixOS.exe --setup` / `--restore`; it finds us through this file.
+/// Mirage can slide the dock away while a maximized window is in use, and can auto-hide
+/// it. Neither is what Sivix OS wants by default, so both are switched off once; turning
+/// them back on in Mirage's own settings sticks.
+fn keep_dock_visible() {
+    let Some(base) = std::env::var_os("APPDATA") else {
+        return;
+    };
+    let path = std::path::Path::new(&base).join("Mirage").join("config.json");
+    let mut v: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    let dock = obj
+        .entry("dock")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(d) = dock.as_object_mut() {
+        d.insert("autohide".into(), false.into());
+        d.insert("hide_when_maximized".into(), false.into());
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&v) {
+        let _ = std::fs::write(&path, text);
+        log::line("mirage: dock set to stay visible (auto-hide and hide-when-maximized off)");
+    }
+}
+
+/// `--apply-update <target>`: this process is the NEW SivixOS.exe, downloaded by Sivix
+/// Settings. It stops the running Sivix OS, puts itself where the old one lived and starts
+/// that copy, which then unpacks its own Files, Settings and Mirage.
+fn apply_update(target: &str) {
+    let target = std::path::PathBuf::from(target);
+    log::line(&format!("update: applying {} over {}", sivix_core::update::CURRENT, target.display()));
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    if target.as_os_str().is_empty() || me == target {
+        log::line("update: nothing to replace");
+        return;
+    }
+    ask_shell_to_quit();
+    // The old watchdog is the same file as the target: wait until it has let go.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while process::mutex_exists(watchdog::WATCHDOG_MUTEX) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let staged = target.with_extension("exe.new");
+    let old = target.with_extension("exe.old");
+    let mut replaced = false;
+    for attempt in 0..40 {
+        if std::fs::copy(&me, &staged).is_ok() {
+            // A running exe can be renamed but not overwritten.
+            let _ = std::fs::remove_file(&old);
+            if target.exists() {
+                let _ = std::fs::rename(&target, &old);
+            }
+            if std::fs::rename(&staged, &target).is_ok() {
+                replaced = true;
+                break;
+            }
+            // Put the old file back if the new name couldn't be taken.
+            if !target.exists() && old.exists() {
+                let _ = std::fs::rename(&old, &target);
+            }
+        }
+        if attempt == 39 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !replaced {
+        let _ = std::fs::remove_file(&staged);
+        log::line("update: couldn't replace the installed file");
+        sys::message(
+            "Sivix OS update",
+            &format!(
+                "The new version was downloaded but couldn't be put in place of:\n{}\n\nIf that folder is protected, move Sivix OS somewhere you own (like Documents) and try again. The new version is saved at:\n{}",
+                target.display(),
+                me.display()
+            ),
+        );
+        let _ = std::process::Command::new(&target).spawn();
+        return;
+    }
+    log::line("update: installed file replaced; starting it");
+    if std::process::Command::new(&target).spawn().is_err() {
+        log::line("update: couldn't start the new copy");
+    }
+}
+
+/// Leftovers of an update, removed once the new copy is running (best effort).
+fn clean_update_leftovers() {
+    let _ = std::fs::remove_dir_all(sivix_core::local_dir().join("update"));
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+        let _ = std::fs::remove_file(exe.with_extension("exe.new"));
+    }
+}
+
 fn remember_own_path() {
     if let Ok(exe) = std::env::current_exe() {
         let file = sivix_core::shell_exe_file();
@@ -90,6 +198,9 @@ fn main() {
         EXIT_CLEAN
     } else if has("--setup") {
         rerun_setup();
+        EXIT_CLEAN
+    } else if has("--apply-update") {
+        apply_update(after("--apply-update").first().map(String::as_str).unwrap_or(""));
         EXIT_CLEAN
     } else if has("--quit") {
         ask_shell_to_quit();
@@ -205,6 +316,7 @@ fn widgets_cli(arg: &str) {
     let mut cfg = Config::load();
     let kind = |name: &str| WidgetKind::ALL.into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(name));
     match arg {
+        "reset-positions" => cfg.widgets.positions.clear(),
         "on" => cfg.widgets.enabled = true,
         "off" => cfg.widgets.enabled = false,
         a if WidgetStyle::from_id(a).is_some() => {
@@ -281,6 +393,7 @@ fn run_shell() -> i32 {
     }
     stop_legacy_preview();
     winshell::com_init();
+    clean_update_leftovers();
     let mut cfg = Config::load();
 
     // A crash/power loss last time may have left the taskbar hidden: undo that first.
@@ -304,7 +417,22 @@ fn run_shell() -> i32 {
     // Mirage is the taskbar: it hides the Windows taskbar and owns it. Sivix OS only adds
     // the top bar, so it never hides or restores the taskbar itself. If Mirage can't start
     // (file missing or not the pinned build) the Windows taskbar simply stays as it is.
+    // A Mirage that isn't the one shipped inside this exe (an old copy, or one installed
+    // separately) is closed first, so the dock you see is always the packaged one.
+    let packaged = sivix_core::mirage_exe_path();
+    if mirage::running_other_than(&packaged) {
+        log::line(&format!(
+            "mirage: closing a different Mirage ({:?}) so the packaged one runs",
+            mirage::running_exe()
+        ));
+        mirage::close_and_restore(&packaged);
+    }
     bundled::ensure_installed(MIRAGE_SHA256);
+    if !cfg.dock_visible_applied && !mirage::is_running() {
+        keep_dock_visible();
+        cfg.dock_visible_applied = true;
+        cfg.save();
+    }
     // Sivix Files and Sivix Settings take File Explorer's and Windows Settings' places in
     // the dock (once, while Mirage is stopped).
     remember_own_path();

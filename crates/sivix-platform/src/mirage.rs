@@ -71,6 +71,23 @@ impl MirageArgs<'_> {
     }
 }
 
+/// The file the running Mirage was started from, if it can be found.
+pub fn running_exe() -> Option<String> {
+    crate::sys::exe_of_window_titled(DOCK_TITLE)
+}
+
+/// True when a Mirage is running that is not the copy at `exe` (an old install, or one
+/// the user set up separately). Sivix OS replaces it with the one that ships with it.
+pub fn running_other_than(exe: &Path) -> bool {
+    if !is_running() {
+        return false;
+    }
+    match running_exe() {
+        Some(p) => !p.eq_ignore_ascii_case(&exe.to_string_lossy()),
+        None => false,
+    }
+}
+
 pub fn is_running() -> bool {
     unsafe {
         match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &HSTRING::from(MUTEX)) {
