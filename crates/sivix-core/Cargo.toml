@@ -1,0 +1,10 @@
+[package]
+name = "sivix-core"
+description = "Config, paths, logging and the pure decision logic shared by every Sivix OS process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

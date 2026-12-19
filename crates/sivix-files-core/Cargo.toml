@@ -1,0 +1,8 @@
+[package]
+name = "sivix-files-core"
+description = "Sivix Files logic that doesn't touch Windows: listing, sorting, selection, grid layout, text editing, formatting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

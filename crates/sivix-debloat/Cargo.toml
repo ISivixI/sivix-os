@@ -1,0 +1,21 @@
+[package]
+name = "sivix-debloat"
+description = "Sivix OS speed and cleanup: presets, the plan each one makes, the undo journal and (on Windows) the code that applies them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sivix-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+  "Win32_Foundation",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]

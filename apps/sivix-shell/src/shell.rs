@@ -1,0 +1,1480 @@
+//! The shell process: owns every surface, reacts to Windows events, and runs the frame
+//! loop only while something animates.
+
+use sivix_compositor::{is_device_lost, now_seconds, FrameClock, Gpu};
+use sivix_core::config::{Accent, Config, DashMode, StyleMode};
+use sivix_core::frame_stats::FrameStats;
+use sivix_core::{log, EXIT_CLEAN, EXIT_RESTART};
+use sivix_platform::monitors::{self, MonitorInfo};
+use sivix_platform::quick;
+use sivix_platform::sys::{self, MenuItem};
+use sivix_platform::winevents::{self, Hooks};
+use sivix_platform::{locale, taskbar};
+use sivix_theme::{accent_by_name, Color, Palette};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_ESCAPE, VK_F12,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::activities::{Act, Activities, AppTile, WinCard};
+use crate::apps::{self, Catalog, Loader, APPS_CATALOG, APPS_ICON, APPS_THUMB};
+use crate::calendar::{self, CalendarPop};
+use crate::dash::{Click, Dash, SHOW_APPS};
+use crate::grab::Grabber;
+use crate::kbhook;
+use crate::overlay::Overlay;
+use crate::quicksettings::{self, HeaderBtn, QuickSettings, SliderKind, ToggleKind};
+use crate::services::{Req, Services, SystemState, What};
+use crate::topbar::{self, Part, TopBar};
+use crate::widgets::{self, Widgets};
+use crate::win::{self, *};
+
+const HOTKEY_OVERLAY: i32 = 0x4144; // "AD"
+const ABN_POSCHANGED: usize = 1;
+const ABN_FULLSCREENAPP: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pop {
+    Quick,
+    Calendar,
+}
+
+pub struct Shell {
+    gpu: Gpu,
+    pub cfg: Config,
+    pal: Palette,
+    msg: HWND,
+    monitors: Vec<MonitorInfo>,
+    bars: Vec<TopBar>,
+    qs: QuickSettings,
+    cal: CalendarPop,
+    open_pop: Option<(Pop, usize)>,
+    qs_dirty: bool,
+    dash: Option<Dash>,
+    activities: Option<Activities>,
+    widgets: Option<Widgets>,
+    super_hook: Option<kbhook::Hook>,
+    corner_latched: bool,
+    overlay: Option<Overlay>,
+    services: Services,
+    loader: Loader,
+    grabber: Grabber,
+    catalog: Catalog,
+    hooks: Hooks,
+    clock: FrameClock,
+    stats: FrameStats,
+    last_frame: Option<f64>,
+    state: SystemState,
+    owns_taskbar: bool,
+    taskbar_created: u32,
+    fullscreen_monitor: Option<isize>,
+    status_key: Vec<&'static str>,
+}
+
+fn palette_for(cfg: &Config, system_dark: bool) -> Palette {
+    let dark = match cfg.appearance.style {
+        StyleMode::FollowSystem => system_dark,
+        StyleMode::Dark => true,
+        StyleMode::Light => false,
+    };
+    let accent = match cfg.appearance.accent {
+        Accent::System => quick::system_accent()
+            .map(Color::hex)
+            .unwrap_or(accent_by_name("blue")),
+        a => accent_by_name(&format!("{a:?}").to_lowercase()),
+    };
+    Palette::new(dark, accent)
+}
+
+impl Shell {
+    /// `owns_taskbar` / `dash_on` come from `sivix_core::policy`, evaluated by the caller
+    /// (which may fall back from Mirage to Sivix OS for this session without saving it).
+    pub fn new(cfg: Config, owns_taskbar: bool, dash_on: bool) -> windows::core::Result<Self> {
+        let t0 = now_seconds();
+        let gpu = Gpu::new()?;
+        let msg = win::create_message_window()?;
+        let monitors = monitors::all();
+        let system_dark = quick::dark_style();
+        let pal = palette_for(&cfg, system_dark);
+        sys::set_menu_theme(pal.dark);
+
+        let mut bars = Vec::new();
+        if cfg.layout.top_bar {
+            for m in &monitors {
+                bars.push(TopBar::new(&gpu, m.clone())?);
+            }
+        }
+        let qs = QuickSettings::new(&gpu)?;
+        let cal = CalendarPop::new(&gpu)?;
+        let dash = if dash_on {
+            monitors
+                .first()
+                .and_then(|m| Dash::new(&gpu, &pal, m.clone(), cfg.dash.icon_size).ok())
+        } else {
+            None
+        };
+        let services = Services::start(msg, WM_SERVICES, cfg.experimental.power_overlay_scheme);
+        let loader = Loader::start(msg, WM_APPS);
+        let grabber = Grabber::start(msg, WM_APPS, APPS_THUMB);
+        let super_hook = if cfg.layout.overview {
+            kbhook::Hook::install(msg, WM_SUPER)
+        } else {
+            None
+        };
+        let hooks = Hooks::install(sys::raw(msg), WM_WINEVENT);
+        let clock = FrameClock::start(msg, WM_FRAME);
+        let stats = FrameStats::new(monitors::max_refresh_hz(&monitors));
+        let mut shell = Self {
+            gpu,
+            cfg,
+            pal,
+            msg,
+            monitors,
+            bars,
+            qs,
+            cal,
+            open_pop: None,
+            qs_dirty: true,
+            dash,
+            activities: None,
+            widgets: None,
+            super_hook,
+            corner_latched: false,
+            overlay: None,
+            services,
+            loader,
+            grabber,
+            catalog: Catalog::default(),
+            hooks,
+            clock,
+            stats,
+            last_frame: None,
+            state: SystemState {
+                dark: system_dark,
+                ..Default::default()
+            },
+            owns_taskbar,
+            taskbar_created: taskbar::taskbar_created_message(),
+            fullscreen_monitor: None,
+            status_key: Vec::new(),
+        };
+        shell.register_notifications();
+        shell.show_bars();
+        if let Some(d) = &mut shell.dash {
+            d.set_items(&shell.gpu, &shell.pal, Vec::new());
+            d.first_layout();
+            d.surf.show(false);
+        }
+        shell.refresh_dash_items();
+        shell.update_dash_visibility();
+        shell.schedule_clock();
+        shell.start_widgets();
+        if shell.cfg.debug.frame_overlay {
+            shell.toggle_overlay();
+        }
+        let _ = shell.gpu.commit();
+        log::line(&format!(
+            "shell up in {:.0} ms: {} monitor(s), font {}, Win-key hook {}, taskbar {}",
+            (now_seconds() - t0) * 1000.0,
+            shell.monitors.len(),
+            shell.gpu.fonts.family(),
+            if shell.super_hook.is_some() { "on" } else { "off" },
+            if owns_taskbar {
+                "replaced by Sivix OS"
+            } else {
+                "left alone"
+            }
+        ));
+        Ok(shell)
+    }
+
+    fn register_notifications(&mut self) {
+        use windows::Win32::System::Power::RegisterPowerSettingNotification;
+        use windows::Win32::System::SystemServices::{
+            GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING,
+        };
+        unsafe {
+            let h = windows::Win32::Foundation::HANDLE(self.msg.0);
+            for g in [GUID_BATTERY_PERCENTAGE_REMAINING, GUID_ACDC_POWER_SOURCE] {
+                let _ = RegisterPowerSettingNotification(h, &g, DEVICE_NOTIFY_WINDOW_HANDLE);
+            }
+            let _ = RegisterHotKey(
+                Some(self.msg),
+                HOTKEY_OVERLAY,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                VK_F12.0 as u32,
+            );
+        }
+    }
+
+    fn bar_bottom(&self, i: usize) -> i32 {
+        self.bars.get(i).map(|b| b.surf.rect[3]).unwrap_or_else(|| {
+            let m = &self.monitors[i.min(self.monitors.len() - 1)];
+            m.rect[1] + topbar::height_px(m.scale)
+        })
+    }
+
+    fn show_bars(&mut self) {
+        let clock = locale::panel_clock(
+            self.cfg.appearance.clock_show_weekday,
+            self.cfg.appearance.clock_show_seconds,
+        );
+        for b in &mut self.bars {
+            b.draw_all(&self.gpu, &self.pal, &self.state, &clock);
+            b.surf.show(false);
+            if self.owns_taskbar {
+                taskbar::appbar_reserve(
+                    sys::raw(b.surf.hwnd),
+                    WM_APPBAR,
+                    b.monitor.rect,
+                    taskbar::EDGE_TOP,
+                    b.surf.h(),
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    // Frame loop
+    // ------------------------------------------------------------------------------
+
+    fn kick(&mut self) {
+        if !self.clock.is_active() {
+            self.last_frame = None;
+            self.clock.request();
+        }
+    }
+
+    fn kick_if(&mut self, started: bool) {
+        if started {
+            self.kick();
+        }
+    }
+
+    fn commit(&mut self) {
+        if let Err(e) = self.gpu.commit() {
+            if is_device_lost(&e) {
+                log::line("GPU device lost; restarting the shell");
+                self.quit(EXIT_RESTART);
+            }
+        }
+    }
+
+    fn on_frame(&mut self) {
+        self.clock.ack();
+        let now = now_seconds();
+        let fallback = 1.0 / monitors::max_refresh_hz(&self.monitors) as f32;
+        let dt = self
+            .last_frame
+            .map(|t| (now - t) as f32)
+            .unwrap_or(fallback);
+        let mut moving = false;
+        for b in &mut self.bars {
+            moving |= b.step(dt);
+        }
+        moving |= self.qs.step(&self.gpu, dt);
+        moving |= self.cal.step(dt);
+        if let Some(d) = &mut self.dash {
+            moving |= d.step(dt);
+        }
+        if let Some(a) = &mut self.activities {
+            moving |= a.step(&self.gpu, dt);
+        }
+        self.commit();
+        let work = ((now_seconds() - now) * 1000.0) as f32;
+        self.stats
+            .push(self.last_frame.map(|t| ((now - t) * 1000.0) as f32), work);
+        if moving {
+            self.last_frame = Some(now);
+        } else {
+            self.clock.idle();
+            self.last_frame = None;
+        }
+    }
+
+    // ------------------------------------------------------------------------------
+    // Message dispatch
+    // ------------------------------------------------------------------------------
+
+    pub fn handle(&mut self, h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        if h == self.msg {
+            return self.handle_msg_window(msg, wp, lp);
+        }
+        if msg == WM_DPICHANGED {
+            // A monitor's scale changed: rebuild once things settle.
+            win::set_timer(self.msg, TIMER_DISPLAY, 400);
+            return Some(LRESULT(0));
+        }
+        if msg == WM_APPBAR {
+            match wp.0 {
+                ABN_FULLSCREENAPP => self.update_fullscreen(),
+                ABN_POSCHANGED if self.owns_taskbar => {
+                    if let Some(b) = self.bars.iter().find(|b| b.surf.hwnd == h) {
+                        taskbar::appbar_reserve(
+                            sys::raw(h),
+                            WM_APPBAR,
+                            b.monitor.rect,
+                            taskbar::EDGE_TOP,
+                            b.surf.h(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return Some(LRESULT(0));
+        }
+        let act_hwnd = self.activities.as_ref().map(|a| a.surf.hwnd);
+        if msg == WM_MOUSEACTIVATE
+            && h != self.qs.pop.surf.hwnd
+            && h != self.cal.pop.surf.hwnd
+            && Some(h) != act_hwnd
+        {
+            return Some(LRESULT(MA_NOACTIVATE as isize));
+        }
+        if Some(h) == act_hwnd {
+            return self.handle_activities(msg, wp, lp);
+        }
+        if self.widgets.as_ref().is_some_and(|w| w.surf.hwnd == h) {
+            return self.handle_widgets(msg, lp);
+        }
+        if let Some(i) = self.bars.iter().position(|b| b.surf.hwnd == h) {
+            return self.handle_bar(i, msg, wp, lp);
+        }
+        if h == self.qs.pop.surf.hwnd {
+            return self.handle_qs(msg, wp, lp);
+        }
+        if h == self.cal.pop.surf.hwnd {
+            return self.handle_cal(msg, wp, lp);
+        }
+        if let Some(d) = &self.dash {
+            if h == d.surf.hwnd {
+                return self.handle_dash(msg, lp);
+            }
+            if h == d.edge.hwnd && msg == WM_MOUSEMOVE {
+                if let Some(d) = &mut self.dash {
+                    d.revealed_by_edge = true;
+                }
+                self.update_dash_visibility();
+                return Some(LRESULT(0));
+            }
+        }
+        if msg == WM_NCHITTEST {
+            if let Some(o) = &self.overlay {
+                if o.surf.hwnd == h {
+                    return Some(LRESULT(HTTRANSPARENT as isize));
+                }
+            }
+        }
+        None
+    }
+
+    fn handle_msg_window(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_FRAME => self.on_frame(),
+            WM_SERVICES => self.on_services(),
+            WM_APPS => self.on_apps(wp.0),
+            WM_WINEVENT => self.on_winevent(wp.0, lp.0),
+            WM_TIMER => self.on_timer(wp.0),
+            WM_HOTKEY if wp.0 as i32 == HOTKEY_OVERLAY => self.toggle_overlay(),
+            WM_SUPER => self.toggle_activities(),
+            WM_WIDGETS => {
+                if let Some(w) = &mut self.widgets {
+                    w.on_worker(&self.gpu);
+                }
+                self.commit();
+            }
+            WM_SETTINGCHANGE => {
+                let what = if lp.0 != 0 {
+                    unsafe {
+                        windows::core::PCWSTR(lp.0 as *const u16)
+                            .to_string()
+                            .unwrap_or_default()
+                    }
+                } else {
+                    String::new()
+                };
+                if what == "ImmersiveColorSet" {
+                    self.services.send(Req::Refresh(What::Theme));
+                } else if wp.0 as u32 == SPI_SETWORKAREA.0 {
+                    // Another app bar moved; nothing to do (Explorer handles maximized windows).
+                }
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => win::set_timer(self.msg, TIMER_DISPLAY, 400),
+            WM_POWERBROADCAST => self.services.send(Req::Refresh(What::Battery)),
+            WM_TIMECHANGE => self.tick_clock(),
+            WM_QUERYENDSESSION => return Some(LRESULT(1)),
+            WM_ENDSESSION if wp.0 != 0 => {
+                // Signing out / shutting down: put the persistent auto-hide setting back so
+                // the taskbar is right even if Sivix OS doesn't start next time.
+                if self.owns_taskbar {
+                    taskbar::restore(&mut self.cfg);
+                }
+            }
+            WM_QUIT_SHELL => self.quit(EXIT_CLEAN),
+            WM_RESTART_SHELL => self.quit(EXIT_RESTART),
+            WM_REBUILD => self.rebuild_surfaces(),
+            WM_CLOSE => self.quit(EXIT_CLEAN),
+            m if m == self.taskbar_created && self.taskbar_created != 0 => {
+                // Explorer restarted: it re-shows the taskbar and forgets app bars.
+                if self.owns_taskbar {
+                    taskbar::rehide();
+                    for b in &self.bars {
+                        taskbar::appbar_reserve(
+                            sys::raw(b.surf.hwnd),
+                            WM_APPBAR,
+                            b.monitor.rect,
+                            taskbar::EDGE_TOP,
+                            b.surf.h(),
+                        );
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    // ------------------------------------------------------------------------------
+    // Top bar
+    // ------------------------------------------------------------------------------
+
+    fn handle_bar(&mut self, i: usize, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        match msg {
+            WM_MOUSEMOVE => {
+                self.watch_hot_corner(i, x, y);
+                let s = self.bars[i].on_move(x, y);
+                self.kick_if(s);
+            }
+            WM_MOUSELEAVE => {
+                self.corner_latched = false;
+                win::kill_timer(self.msg, TIMER_CORNER);
+                let s = self.bars[i].on_leave();
+                self.kick_if(s);
+            }
+            WM_LBUTTONDOWN => {
+                let s = self.bars[i].on_down(x, y);
+                self.kick_if(s);
+            }
+            WM_LBUTTONUP => {
+                if let Some(p) = self.bars[i].on_up(x, y) {
+                    self.on_bar_click(i, p);
+                }
+                self.kick();
+            }
+            WM_MOUSEWHEEL => {
+                // Scroll over the status area changes the volume, like GNOME.
+                let (sx, sy) = win::mouse_xy(lp); // wheel coordinates are screen coordinates
+                if self.bars[i].part_at_screen(sx, sy) == Some(Part::Status) {
+                    let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / 120.0;
+                    if let Some(v) = self.state.volume {
+                        let nv = (v + delta * 0.05).clamp(0.0, 1.0);
+                        self.state.volume = Some(nv);
+                        self.services.send(Req::SetVolume(nv));
+                    }
+                }
+            }
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    fn on_bar_click(&mut self, i: usize, p: Part) {
+        match p {
+            Part::Activities => self.toggle_activities(),
+            Part::Clock => self.toggle_pop(Pop::Calendar, i),
+            Part::Status => self.toggle_pop(Pop::Quick, i),
+        }
+    }
+
+    /// Quick Settings' right edge lines up with the status area's right edge (GNOME).
+    fn qs_anchor(&self, bar: usize) -> i32 {
+        let b = &self.bars[bar];
+        let right = b.part_rect_screen(Part::Status)[2];
+        right - (sivix_theme::metrics::QS_WIDTH * b.monitor.scale / 2.0) as i32
+    }
+
+    fn toggle_pop(&mut self, which: Pop, bar: usize) {
+        if self.open_pop == Some((which, bar)) {
+            self.close_popovers();
+            return;
+        }
+        let fg = sys::foreground();
+        let own = |h: isize| sys::window_pid(h) == sys::own_pid();
+        let prev = if own(fg) { 0 } else { fg };
+        self.close_activities(false);
+        self.close_popovers();
+        if self.bars.is_empty() {
+            return;
+        }
+        let mon = self.bars[bar].monitor.clone();
+        let bottom = self.bar_bottom(bar);
+        let started = match which {
+            Pop::Quick => {
+                let anchor = self.qs_anchor(bar);
+                self.services.send(Req::Refresh(What::Radios));
+                self.services.send(Req::Refresh(What::Brightness));
+                self.qs
+                    .layout(&self.gpu, &self.pal, &self.state, &mon, bottom, anchor);
+                self.qs_dirty = false;
+                self.qs.pop.bar = bar;
+                self.qs.pop.open(prev)
+            }
+            Pop::Calendar => {
+                let (ax, _) = self.bars[bar].anchor(Part::Clock);
+                self.cal.layout(&self.gpu, &self.pal, &mon, bottom, ax);
+                self.cal.pop.bar = bar;
+                self.cal.pop.open(prev)
+            }
+        };
+        let part = if which == Pop::Quick {
+            Part::Status
+        } else {
+            Part::Clock
+        };
+        let s = self.bars[bar].set_active(Some(part));
+        self.open_pop = Some((which, bar));
+        self.kick_if(started || s);
+        self.commit();
+    }
+
+    /// Close one popover (e.g. it lost focus) without touching one that just opened.
+    fn close_pop(&mut self, which: Pop) {
+        let s = match which {
+            Pop::Quick => self.qs.pop.close(),
+            Pop::Calendar => self.cal.pop.close(),
+        };
+        let mut started = s;
+        if self.open_pop.map(|(p, _)| p) == Some(which) {
+            self.open_pop = None;
+            for b in &mut self.bars {
+                started |= b.set_active(None);
+            }
+        }
+        self.kick_if(started);
+    }
+
+    fn close_popovers(&mut self) {
+        let mut s = self.qs.pop.close();
+        s |= self.cal.pop.close();
+        for b in &mut self.bars {
+            s |= b.set_active(None);
+        }
+        self.open_pop = None;
+        self.kick_if(s);
+    }
+
+    // ------------------------------------------------------------------------------
+    // Quick Settings
+    // ------------------------------------------------------------------------------
+
+    fn handle_qs(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        match msg {
+            WM_ACTIVATE | WM_REACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+                self.close_pop(Pop::Quick)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => self.close_pop(Pop::Quick),
+            WM_MOUSEMOVE => {
+                let (s, a) = self.qs.on_move(&self.gpu, x, y);
+                if let Some(a) = a {
+                    self.qs_action(a);
+                }
+                self.kick_if(s);
+            }
+            WM_MOUSELEAVE => {
+                let s = self.qs.on_leave();
+                self.kick_if(s);
+            }
+            WM_LBUTTONDOWN => {
+                if self.qs.outside(x, y) {
+                    self.close_popovers();
+                } else {
+                    let (s, a) = self.qs.on_down(&self.gpu, x, y);
+                    if let Some(a) = a {
+                        self.qs_action(a);
+                    }
+                    self.kick_if(s);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(a) = self.qs.on_up(x, y) {
+                    self.qs_action(a);
+                }
+            }
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    fn qs_action(&mut self, a: quicksettings::Action) {
+        use quicksettings::Action as A;
+        let st = &mut self.state;
+        match a {
+            A::Header(HeaderBtn::Screenshot) => {
+                self.close_popovers();
+                sys::shell_open("ms-screenclip:", None);
+            }
+            A::Header(HeaderBtn::Settings) => {
+                self.close_popovers();
+                // M4 replaces this with Sivix OS's own Settings app.
+                sys::shell_open("ms-settings:", None);
+            }
+            A::Header(HeaderBtn::Lock) => {
+                self.close_popovers();
+                sys::lock();
+            }
+            A::Header(HeaderBtn::Power) => {
+                let owner = sys::raw(self.qs.pop.surf.hwnd);
+                let (x, y) = sys::cursor_pos();
+                win::after(move || {
+                    let items = [
+                        MenuItem::item(1, "Suspend"),
+                        MenuItem::item(2, "Restart…"),
+                        MenuItem::item(3, "Power Off…"),
+                        MenuItem::item(4, "Log Out"),
+                        MenuItem::Separator,
+                        MenuItem::item(8, "Run Setup Again…"),
+                        MenuItem::item(9, "Quit Sivix OS (restore the Windows taskbar)"),
+                    ];
+                    let choice = sys::popup_menu(owner, &items, x, y, false);
+                    win::with_shell(|s| s.close_popovers());
+                    match choice {
+                        Some(1) => sys::sleep(),
+                        Some(2) if sys::confirm("Restart", "Restart the computer now?") => {
+                            sys::restart()
+                        }
+                        Some(3) if sys::confirm("Power Off", "Shut down the computer now?") => {
+                            sys::shut_down()
+                        }
+                        Some(4) => sys::sign_out(),
+                        Some(8) => {
+                            if let Ok(exe) = std::env::current_exe() {
+                                let _ = std::process::Command::new(exe).arg("--setup").spawn();
+                            }
+                        }
+                        Some(9) => {
+                            win::with_shell(|s| s.quit(EXIT_CLEAN));
+                        }
+                        _ => {}
+                    }
+                });
+            }
+            A::Toggle(k) => {
+                // Flip the local state at once (GNOME toggles feel instant); the services
+                // thread confirms with the real state a moment later.
+                match k {
+                    ToggleKind::Wifi => {
+                        let on = st.wifi_radio != Some(true);
+                        st.wifi_radio = Some(on);
+                        self.services.send(Req::SetWifi(on));
+                    }
+                    ToggleKind::Bluetooth => {
+                        let on = st.bt_radio != Some(true);
+                        st.bt_radio = Some(on);
+                        self.services.send(Req::SetBluetooth(on));
+                    }
+                    ToggleKind::PowerMode => {
+                        let next = st.power_mode.unwrap_or(quick::PowerMode::Balanced).next();
+                        st.power_mode = Some(next);
+                        self.services.send(Req::SetPowerMode(next));
+                    }
+                    ToggleKind::NightLight => {
+                        self.close_popovers();
+                        quick::open_settings_page("ms-settings:nightlight");
+                    }
+                    ToggleKind::DarkStyle => {
+                        st.dark = !st.dark;
+                        self.services.send(Req::SetDark(st.dark));
+                    }
+                    ToggleKind::Airplane => {
+                        st.airplane = !st.airplane;
+                        self.services.send(Req::SetAirplane(st.airplane));
+                    }
+                }
+                let s = self.qs.update(&self.gpu, &self.pal, &self.state, false);
+                self.kick_if(s);
+            }
+            A::SliderIcon(SliderKind::Volume) => self.services.send(Req::ToggleMute),
+            A::SliderIcon(SliderKind::Brightness) => {}
+            A::Slider(SliderKind::Volume, v) => self.services.send(Req::SetVolume(v)),
+            A::Slider(SliderKind::Brightness, v) => self.services.send(Req::SetBrightness(v)),
+        }
+    }
+
+    fn handle_cal(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        match msg {
+            WM_ACTIVATE | WM_REACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+                self.close_pop(Pop::Calendar)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => self.close_pop(Pop::Calendar),
+            WM_MOUSEMOVE => {
+                let s = self.cal.on_move(x, y);
+                self.kick_if(s);
+            }
+            WM_MOUSELEAVE => {
+                let s = self.cal.on_leave();
+                self.kick_if(s);
+            }
+            WM_LBUTTONDOWN => {
+                if self.cal.outside(x, y) {
+                    self.close_popovers();
+                } else {
+                    self.cal.on_down(x, y);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(calendar::Action::OpenNotifications) =
+                    self.cal.on_up(&self.gpu, &self.pal, x, y)
+                {
+                    self.close_popovers();
+                    sys::send_chord(&[sys::VK_WIN, b'N' as u16]);
+                }
+            }
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    // ------------------------------------------------------------------------------
+    // Activities overview and App Grid
+    // ------------------------------------------------------------------------------
+
+    fn watch_hot_corner(&mut self, bar: usize, x: i32, y: i32) {
+        let on = self.cfg.layout.overview && self.cfg.layout.hot_corner;
+        if on && x <= 1 && y <= 1 && self.bars[bar].monitor.primary {
+            if !self.corner_latched {
+                // A short pause, so brushing past the corner doesn't open it.
+                self.corner_latched = true;
+                win::set_timer(self.msg, TIMER_CORNER, 180);
+            }
+        } else if x > 8 || y > 8 {
+            self.corner_latched = false;
+            win::kill_timer(self.msg, TIMER_CORNER);
+        }
+    }
+
+    fn toggle_activities(&mut self) {
+        if self.activities.as_ref().is_some_and(|a| a.is_open()) {
+            self.close_activities(true);
+        } else {
+            self.open_activities();
+        }
+    }
+
+    fn open_activities(&mut self) {
+        if !self.cfg.layout.overview {
+            return;
+        }
+        self.close_popovers();
+        let Some(mi) = self
+            .monitors
+            .iter()
+            .position(|m| m.primary)
+            .or(if self.monitors.is_empty() { None } else { Some(0) })
+        else {
+            return;
+        };
+        let mon = self.monitors[mi].clone();
+        let bar_bottom = self.bar_bottom(mi);
+        if self.activities.is_none() {
+            match Activities::new(&self.gpu, &self.pal) {
+                Ok(a) => self.activities = Some(a),
+                Err(e) => {
+                    log::line(&format!("Activities: could not create its window: {e}"));
+                    return;
+                }
+            }
+        }
+        let fg = sys::foreground();
+        let prev = if sys::window_pid(fg) == sys::own_pid() { 0 } else { fg };
+        // Top-most window first, like Alt+Tab.
+        let wins: Vec<WinCard> = sys::list_app_windows()
+            .into_iter()
+            .map(|w| {
+                let (id, app) = self.catalog.identify(&w);
+                WinCard {
+                    hwnd: w.hwnd,
+                    title: w.title,
+                    app,
+                    id,
+                    minimized: w.minimized,
+                }
+            })
+            .collect();
+        let loaded = self.catalog.is_loaded();
+        let tiles = self.app_tiles();
+        let Some(a) = &mut self.activities else { return };
+        a.open(&self.gpu, &self.pal, &mon, bar_bottom, wins, tiles, loaded, prev);
+        for b in &mut self.bars {
+            b.set_active(None);
+        }
+        if let Some(b) = self.bars.get_mut(mi) {
+            b.set_active(Some(Part::Activities));
+        }
+        self.request_activity_assets();
+        self.kick();
+    }
+
+    fn app_tiles(&self) -> Vec<AppTile> {
+        let mut apps: Vec<AppTile> = self
+            .catalog
+            .apps
+            .iter()
+            .map(|a| AppTile {
+                id: format!("app:{}", a.parsing),
+                name: a.name.clone(),
+            })
+            .collect();
+        apps.sort_by_key(|a| a.name.to_lowercase());
+        apps
+    }
+
+    /// Asks for the icons and window snapshots the open overview still lacks.
+    fn request_activity_assets(&mut self) {
+        let Some(a) = &mut self.activities else { return };
+        let px = a.icon_px();
+        for id in a.icons_to_request() {
+            self.loader.request_icon(&id, px);
+        }
+        for (hwnd, w, h) in a.thumb_wants() {
+            self.grabber.request(hwnd, w, h);
+        }
+    }
+
+    fn refresh_activities_apps(&mut self) {
+        if !self.activities.as_ref().is_some_and(|a| a.is_open()) {
+            return;
+        }
+        let tiles = self.app_tiles();
+        if let Some(a) = &mut self.activities {
+            a.set_apps(&self.gpu, tiles);
+        }
+        self.request_activity_assets();
+    }
+
+    fn close_activities(&mut self, restore_focus: bool) {
+        let Some(a) = &mut self.activities else { return };
+        if !a.is_open() {
+            return;
+        }
+        let s = a.close(restore_focus);
+        for b in &mut self.bars {
+            b.set_active(None);
+        }
+        self.kick_if(s);
+        self.kick();
+    }
+
+    fn handle_activities(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        let mut act = Act::None;
+        let mut deactivated = false;
+        {
+            let a = self.activities.as_mut()?;
+            match msg {
+                WM_MOUSEACTIVATE => return Some(LRESULT(MA_ACTIVATE as isize)),
+                WM_ACTIVATE | WM_REACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+                    deactivated = true
+                }
+                WM_MOUSEMOVE => {
+                    a.on_move(&self.gpu, x, y);
+                    a.surf.track_leave();
+                }
+                WM_MOUSELEAVE => a.on_leave(&self.gpu),
+                WM_LBUTTONDOWN => a.on_down(x, y),
+                WM_LBUTTONUP => act = a.on_up(&self.gpu, x, y),
+                WM_MOUSEWHEEL => {
+                    let notches = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / 120.0;
+                    a.on_wheel(notches);
+                }
+                WM_CHAR => a.on_char(&self.gpu, wp.0 as u16),
+                WM_KEYDOWN => act = a.on_key(&self.gpu, wp.0 as u16),
+                // Alt+F4 must close the overview, not destroy its window.
+                WM_CLOSE => act = Act::Close,
+                _ => return None,
+            }
+        }
+        match act {
+            Act::None => {}
+            Act::Close => self.close_activities(true),
+            Act::Activate(h) => {
+                self.close_activities(false);
+                sys::activate(h);
+            }
+            Act::CloseWindow(h) => {
+                sys::close_window(h);
+                if let Some(a) = &mut self.activities {
+                    a.remove_window(h);
+                    a.flush(&self.gpu);
+                }
+            }
+            Act::Launch(id) => {
+                self.close_activities(false);
+                apps::launch(&id);
+            }
+        }
+        if deactivated {
+            self.close_activities(false);
+        }
+        self.kick();
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    // ------------------------------------------------------------------------------
+    // Desktop widgets
+    // ------------------------------------------------------------------------------
+
+    fn start_widgets(&mut self) {
+        win::kill_timer(self.msg, TIMER_WIDGETS);
+        self.widgets = None;
+        if !self.cfg.widgets.enabled || !self.cfg.widgets.any_on() {
+            return;
+        }
+        let Some(mon) = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .or(self.monitors.first())
+            .cloned()
+        else {
+            return;
+        };
+        match Widgets::new(&self.gpu, &self.cfg, &mon, self.msg) {
+            Ok(w) => {
+                self.widgets = Some(w);
+                win::set_timer(self.msg, TIMER_WIDGETS, 1000);
+                log::line("desktop widgets up");
+            }
+            Err(e) => log::line(&format!("desktop widgets failed: {e}")),
+        }
+    }
+
+    fn handle_widgets(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        let w = self.widgets.as_mut()?;
+        match msg {
+            WM_LBUTTONDOWN => w.on_down(x, y),
+            WM_LBUTTONUP => {
+                if let widgets::Click::FindCity = w.on_up(x, y) {
+                    let notify = self.msg;
+                    win::after(move || widgets::find_city_flow(notify));
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    // ------------------------------------------------------------------------------
+    // Dash
+    // ------------------------------------------------------------------------------
+
+    fn handle_dash(&mut self, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+        let (x, y) = win::mouse_xy(lp);
+        let click = match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP => Some(Click::Primary),
+            WM_MBUTTONDOWN | WM_MBUTTONUP => Some(Click::Middle),
+            WM_RBUTTONDOWN | WM_RBUTTONUP => Some(Click::Secondary),
+            _ => None,
+        };
+        let d = self.dash.as_mut()?;
+        match msg {
+            WM_MOUSEMOVE => {
+                let s = d.on_move(&self.gpu, &self.pal, x, y);
+                win::kill_timer(self.msg, TIMER_DASH);
+                self.kick_if(s);
+            }
+            WM_MOUSELEAVE => {
+                let s = d.on_leave(&self.gpu, &self.pal);
+                win::set_timer(self.msg, TIMER_DASH, 400);
+                self.kick_if(s);
+            }
+            WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN => d.on_down(x, y, click.unwrap()),
+            WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
+                if let Some((i, c)) = d.on_up(x, y, click.unwrap()) {
+                    self.dash_click(i, c);
+                }
+            }
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    fn dash_click(&mut self, i: usize, c: Click) {
+        let Some(d) = self.dash.as_mut() else { return };
+        let it = &d.items[i];
+        let id = it.id.clone();
+        if id == SHOW_APPS {
+            // M2: App Grid. Until then, the Start menu lists every app.
+            sys::send_chord(&[sys::VK_WIN]);
+            return;
+        }
+        let windows = it.windows.clone();
+        let favorite = it.favorite;
+        match c {
+            Click::Primary if !windows.is_empty() => {
+                let fg = sys::foreground();
+                if windows.iter().any(|w| w.hwnd == fg && !w.minimized) {
+                    sys::minimize(fg);
+                } else {
+                    let w = windows.iter().find(|w| !w.minimized).unwrap_or(&windows[0]);
+                    sys::activate(w.hwnd);
+                }
+            }
+            Click::Primary | Click::Middle => {
+                apps::launch(&id);
+                let s = d.pulse(i);
+                self.kick_if(s);
+            }
+            Click::Secondary => {
+                let owner = sys::raw(d.surf.hwnd);
+                let (x, y) = d.item_anchor(i);
+                let running = !windows.is_empty();
+                win::after(move || {
+                    let mut items = vec![MenuItem::item(1, "New Window")];
+                    items.push(MenuItem::item(
+                        2,
+                        if favorite {
+                            "Remove from Favorites"
+                        } else {
+                            "Pin to Dash"
+                        },
+                    ));
+                    if running {
+                        items.push(MenuItem::Separator);
+                        items.push(MenuItem::item(
+                            3,
+                            if windows.len() > 1 {
+                                "Quit All Windows"
+                            } else {
+                                "Quit"
+                            },
+                        ));
+                    }
+                    let choice = sys::popup_menu(owner, &items, x, y, true);
+                    win::with_shell(|s| match choice {
+                        Some(1) => {
+                            apps::launch(&id);
+                            if let Some(d) = s.dash.as_mut() {
+                                if let Some(i) = d.items.iter().position(|it| it.id == id) {
+                                    let st = d.pulse(i);
+                                    s.kick_if(st);
+                                }
+                            }
+                        }
+                        Some(2) => s.toggle_favorite(&id),
+                        Some(3) => windows.iter().for_each(|w| sys::close_window(w.hwnd)),
+                        _ => {}
+                    });
+                });
+            }
+        }
+    }
+
+    fn toggle_favorite(&mut self, id: &str) {
+        let favs = &mut self.cfg.dash.favorites;
+        if let Some(p) = favs.iter().position(|f| f == id) {
+            favs.remove(p);
+        } else {
+            favs.push(id.to_string());
+        }
+        self.cfg.save();
+        self.refresh_dash_items();
+        self.commit();
+    }
+
+    fn refresh_dash_items(&mut self) {
+        // Until Start's app list is loaded (a fraction of a second after start) windows
+        // can't be matched to apps, so the Dash would churn; wait for it.
+        if self.dash.is_none() || !self.catalog.is_loaded() {
+            return;
+        }
+        let running = apps::running(&self.catalog);
+        let mut used = vec![false; running.len()];
+        let mut list = Vec::new();
+        for fav in &self.cfg.dash.favorites {
+            let exe = self.catalog.exe_for(fav);
+            let mut wins = Vec::new();
+            for (k, (rid, _, ws)) in running.iter().enumerate() {
+                let exe_match = exe
+                    .as_deref()
+                    .is_some_and(|e| ws.iter().any(|w| w.exe == e));
+                if rid == fav || exe_match {
+                    wins.extend(ws.iter().cloned());
+                    used[k] = true;
+                }
+            }
+            list.push((fav.clone(), self.catalog.name_for(fav), true, wins));
+        }
+        for (k, (rid, name, ws)) in running.into_iter().enumerate() {
+            if !used[k] {
+                list.push((rid, name, false, ws));
+            }
+        }
+        let d = self.dash.as_mut().unwrap();
+        let s = d.set_items(&self.gpu, &self.pal, list);
+        let px = d.icon_px();
+        for it in &mut d.items {
+            if !it.icon_requested && it.id != SHOW_APPS {
+                it.icon_requested = true;
+                self.loader.request_icon(&it.id, px);
+            }
+        }
+        self.kick_if(s);
+        self.update_dash_visibility();
+    }
+
+    fn foreground_overlaps(&self, r: [i32; 4]) -> bool {
+        let fg = sys::foreground();
+        if fg == 0 || sys::window_pid(fg) == sys::own_pid() || sys::is_desktop_or_minimized(fg) {
+            return false;
+        }
+        let mut wr = RECT::default();
+        let ok = unsafe {
+            DwmGetWindowAttribute(
+                sys::hwnd(fg),
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut wr as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+        }
+        .is_ok();
+        if !ok {
+            return false;
+        }
+        wr.left < r[2] && wr.right > r[0] && wr.top < r[3] && wr.bottom > r[1]
+    }
+
+    fn update_dash_visibility(&mut self) {
+        let Some(d) = self.dash.as_ref() else { return };
+        let fs = self.fullscreen_monitor == Some(d.monitor.handle);
+        let want = !fs
+            && match self.cfg.dash.mode {
+                DashMode::Always => true,
+                DashMode::OverviewOnly => false,
+                DashMode::Intellihide => {
+                    d.pointer_inside
+                        || d.revealed_by_edge
+                        || !self.foreground_overlaps(d.target_rect_screen())
+                }
+            };
+        let s = self.dash.as_mut().unwrap().set_shown(want);
+        self.kick_if(s);
+    }
+
+    // ------------------------------------------------------------------------------
+    // Events from other threads / Windows
+    // ------------------------------------------------------------------------------
+
+    fn on_services(&mut self) {
+        let new = self.services.snapshot();
+        let theme_changed = new.dark != self.state.dark;
+        self.state = new;
+        if theme_changed && self.cfg.appearance.style == StyleMode::FollowSystem {
+            self.restyle();
+        }
+        let key = topbar::status_icons(&self.state);
+        if key != self.status_key {
+            self.status_key = key;
+            for b in &mut self.bars {
+                b.draw_status(&self.gpu, &self.pal, &self.state);
+            }
+        }
+        if self.qs.pop.is_open() {
+            if self.qs.needs_relayout(&self.state) {
+                if let Some((Pop::Quick, bar)) = self.open_pop {
+                    let mon = self.bars[bar].monitor.clone();
+                    let bottom = self.bar_bottom(bar);
+                    let anchor = self.qs_anchor(bar);
+                    self.qs
+                        .layout(&self.gpu, &self.pal, &self.state, &mon, bottom, anchor);
+                }
+            } else {
+                let s = self.qs.update(&self.gpu, &self.pal, &self.state, false);
+                self.qs.redraw_battery(&self.gpu, &self.pal, &self.state);
+                self.kick_if(s);
+            }
+        } else {
+            self.qs_dirty = true;
+        }
+        self.commit();
+    }
+
+    fn on_apps(&mut self, kind: usize) {
+        match kind {
+            APPS_CATALOG => {
+                let apps = self
+                    .loader
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_default();
+                self.catalog = Catalog::new(apps);
+                self.seed_favorites();
+                self.refresh_dash_items();
+                self.refresh_activities_apps();
+            }
+            APPS_ICON => {
+                let icons: Vec<_> = std::mem::take(&mut *self.loader.icons.lock().unwrap());
+                if let Some(d) = &mut self.dash {
+                    for px in &icons {
+                        d.set_icon(&self.gpu, &self.pal, px);
+                    }
+                }
+                if let Some(a) = &mut self.activities {
+                    for px in &icons {
+                        a.set_icon(px);
+                    }
+                    a.flush(&self.gpu);
+                }
+            }
+            APPS_THUMB => {
+                let thumbs = std::mem::take(&mut *self.grabber.done.lock().unwrap());
+                if let Some(a) = &mut self.activities {
+                    for t in thumbs {
+                        a.set_thumb(t);
+                    }
+                    a.flush(&self.gpu);
+                }
+            }
+            _ => {}
+        }
+        self.commit();
+    }
+
+    fn seed_favorites(&mut self) {
+        if self.cfg.dash.favorites_seeded || !self.catalog.is_loaded() {
+            return;
+        }
+        let mut favs = sivix_core::mirage_import::pinned_ids_from_disk();
+        if favs.is_empty() {
+            for name in [
+                "File Explorer",
+                "Microsoft Edge",
+                "Firefox",
+                "Google Chrome",
+                "Terminal",
+                "Settings",
+                "Microsoft Store",
+            ] {
+                if let Some(id) = self.catalog.find_by_name(name) {
+                    favs.push(id);
+                }
+            }
+        }
+        self.cfg.dash.favorites = favs;
+        self.cfg.dash.favorites_seeded = true;
+        self.cfg.save();
+    }
+
+    fn on_winevent(&mut self, kind: usize, hwnd: isize) {
+        match kind {
+            winevents::KIND_WINDOWS => win::set_timer(self.msg, TIMER_WINDOWS, 60),
+            winevents::KIND_FOREGROUND => {
+                self.hooks.watch_location_of(hwnd);
+                if let Some(w) = &self.widgets {
+                    w.restack();
+                }
+                self.update_fullscreen();
+                self.update_dash_visibility();
+                win::set_timer(self.msg, TIMER_WINDOWS, 60);
+            }
+            winevents::KIND_GEOMETRY => {
+                self.update_fullscreen();
+                self.update_dash_visibility();
+            }
+            _ => {}
+        }
+        self.commit();
+    }
+
+    fn update_fullscreen(&mut self) {
+        let fg = sys::foreground();
+        let fs = (fg != 0 && sys::is_fullscreen(fg)).then(|| {
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            unsafe { MonitorFromWindow(sys::hwnd(fg), MONITOR_DEFAULTTONEAREST).0 as isize }
+        });
+        if fs == self.fullscreen_monitor {
+            return;
+        }
+        self.fullscreen_monitor = fs;
+        for b in &mut self.bars {
+            let hide = fs == Some(b.monitor.handle);
+            if hide != b.fullscreen_hidden {
+                b.fullscreen_hidden = hide;
+                if hide {
+                    b.surf.hide();
+                } else {
+                    b.surf.show(false);
+                }
+            }
+        }
+        self.update_dash_visibility();
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_CLOCK => self.tick_clock(),
+            TIMER_WINDOWS => {
+                win::kill_timer(self.msg, TIMER_WINDOWS);
+                self.refresh_dash_items();
+            }
+            TIMER_DISPLAY => {
+                win::kill_timer(self.msg, TIMER_DISPLAY);
+                self.rebuild_surfaces();
+            }
+            TIMER_CORNER => {
+                win::kill_timer(self.msg, TIMER_CORNER);
+                // Only if the pointer is still pushed into the corner after the pause.
+                let (cx, cy) = sys::cursor_pos();
+                let in_corner = self
+                    .monitors
+                    .iter()
+                    .any(|m| m.primary && cx <= m.rect[0] + 2 && cy <= m.rect[1] + 2);
+                if in_corner && self.activities.as_ref().is_none_or(|a| !a.is_open()) {
+                    self.open_activities();
+                }
+            }
+            TIMER_WIDGETS => {
+                if let Some(w) = &mut self.widgets {
+                    w.tick(&self.gpu);
+                }
+            }
+            TIMER_DASH => {
+                win::kill_timer(self.msg, TIMER_DASH);
+                if let Some(d) = &mut self.dash {
+                    if !d.pointer_inside {
+                        d.revealed_by_edge = false;
+                    }
+                }
+                self.update_dash_visibility();
+            }
+            TIMER_OVERLAY => {
+                let animating = self.clock.is_active();
+                if let Some(o) = &mut self.overlay {
+                    o.draw(&self.gpu, &self.stats, &self.monitors, animating);
+                }
+            }
+            _ => {}
+        }
+        self.commit();
+    }
+
+    fn schedule_clock(&mut self) {
+        let secs = self.cfg.appearance.clock_show_seconds;
+        win::set_timer(self.msg, TIMER_CLOCK, locale::ms_until_next(secs) + 20);
+    }
+
+    fn tick_clock(&mut self) {
+        let text = locale::panel_clock(
+            self.cfg.appearance.clock_show_weekday,
+            self.cfg.appearance.clock_show_seconds,
+        );
+        for b in &mut self.bars {
+            if b.clock_text() != text {
+                b.draw_clock(&self.gpu, &self.pal, &text);
+            }
+        }
+        self.schedule_clock();
+    }
+
+    fn toggle_overlay(&mut self) {
+        if self.overlay.take().is_some() {
+            win::kill_timer(self.msg, TIMER_OVERLAY);
+        } else if let Some(m) = self.monitors.first() {
+            let bar_h = topbar::height_px(m.scale);
+            if let Ok(mut o) = Overlay::new(&self.gpu, m, bar_h) {
+                o.draw(&self.gpu, &self.stats, &self.monitors, false);
+                self.overlay = Some(o);
+                self.stats.reset();
+                win::set_timer(self.msg, TIMER_OVERLAY, 250);
+            }
+        }
+        self.commit();
+    }
+
+    fn restyle(&mut self) {
+        self.pal = palette_for(&self.cfg, self.state.dark);
+        sys::set_menu_theme(self.pal.dark);
+        let clock = locale::panel_clock(
+            self.cfg.appearance.clock_show_weekday,
+            self.cfg.appearance.clock_show_seconds,
+        );
+        for b in &mut self.bars {
+            b.draw_all(&self.gpu, &self.pal, &self.state, &clock);
+        }
+        if let Some(d) = &mut self.dash {
+            d.draw_chrome(&self.gpu, &self.pal);
+        }
+        self.close_popovers();
+        self.qs_dirty = true;
+    }
+
+    /// Monitors were added/removed/rearranged or DPI changed: rebuild bars and Dash.
+    fn rebuild_surfaces(&mut self) {
+        self.close_popovers();
+        // Its window is sized for the old display layout; it is made again when needed.
+        self.activities = None;
+        self.widgets = None;
+        for b in self.bars.drain(..) {
+            taskbar::appbar_remove(sys::raw(b.surf.hwnd));
+        }
+        self.monitors = monitors::all();
+        self.stats
+            .set_refresh(monitors::max_refresh_hz(&self.monitors));
+        if self.cfg.layout.top_bar {
+            for m in &self.monitors {
+                if let Ok(b) = TopBar::new(&self.gpu, m.clone()) {
+                    self.bars.push(b);
+                }
+            }
+        }
+        if self.owns_taskbar {
+            taskbar::rehide();
+        }
+        self.show_bars();
+        if self.dash.is_some() {
+            self.dash = self.monitors.first().and_then(|m| {
+                Dash::new(&self.gpu, &self.pal, m.clone(), self.cfg.dash.icon_size).ok()
+            });
+            if let Some(d) = &mut self.dash {
+                d.set_items(&self.gpu, &self.pal, Vec::new());
+                d.first_layout();
+                d.surf.show(false);
+            }
+            self.refresh_dash_items();
+        }
+        self.start_widgets();
+        if self.overlay.is_some() {
+            self.overlay = None;
+            self.toggle_overlay();
+        }
+        self.commit();
+        log::line(&format!(
+            "display change: rebuilt for {} monitor(s)",
+            self.monitors.len()
+        ));
+    }
+
+    pub fn quit(&mut self, code: i32) {
+        if self.owns_taskbar && code == EXIT_CLEAN {
+            taskbar::restore(&mut self.cfg);
+        }
+        self.close_popovers();
+        self.activities = None;
+        self.widgets = None;
+        self.super_hook = None;
+        self.overlay = None;
+        unsafe { PostQuitMessage(code) };
+    }
+}

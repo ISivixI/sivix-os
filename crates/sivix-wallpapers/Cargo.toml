@@ -1,0 +1,11 @@
+[package]
+name = "sivix-wallpapers"
+description = "Procedural 4K wallpapers (pure Rust, no dependencies): smooth gradients, soft shapes, dithered so there is no banding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[[example]]
+name = "preview"

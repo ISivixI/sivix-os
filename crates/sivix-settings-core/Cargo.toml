@@ -1,0 +1,8 @@
+[package]
+name = "sivix-settings-core"
+description = "Sivix Settings: the catalog of settings pages and the search over it (no Windows calls)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sivix-core",
+    "crates/sivix-theme",
+    "crates/sivix-platform",
+    "crates/sivix-compositor",
+    "crates/sivix-wallpapers",
+    "crates/sivix-files-core",
+    "crates/sivix-settings-core",
+    "crates/sivix-debloat",
+    "apps/sivix-shell",
+    "apps/sivix-files",
+    "apps/sivix-settings",
+    # M4: apps/sivix-settings
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+sivix-core = { path = "crates/sivix-core" }
+sivix-theme = { path = "crates/sivix-theme" }
+sivix-platform = { path = "crates/sivix-platform" }
+sivix-compositor = { path = "crates/sivix-compositor" }
+sivix-wallpapers = { path = "crates/sivix-wallpapers" }
+sivix-files-core = { path = "crates/sivix-files-core" }
+sivix-settings-core = { path = "crates/sivix-settings-core" }
+sivix-debloat = { path = "crates/sivix-debloat" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Same version Mirage uses, so its platform code is shared verbatim.
+windows = { version = "0.101", default-features = false, features = ["std"] }
+windows-core = "0.101"
+windows-numerics = "0.101"
+
+# The always-on shell is built for size *and* speed: one codegen unit with fat LTO lets
+# the optimizer drop the large unused parts of the `windows` bindings, and panic=abort
+# removes unwinding landing pads (the panic hook still runs, and the watchdog restores
+# the taskbar if the process dies).
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
+# `cargo build --profile release-small` for the on-demand apps (Settings, Files, Setup),
+# where startup size matters more than peak throughput.
+[profile.release-small]
+inherits = "release"
+opt-level = "s"
