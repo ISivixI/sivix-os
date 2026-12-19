@@ -245,7 +245,7 @@ Nothing in the widgets has been run on Windows by its author.
 Nothing in Sivix Settings has been run on Windows by its author; this is the first pass over it.
 
 21. Start `SivixSettings.exe`: a dark window, your name with a red avatar, a search box, an update banner and six category cards (Updates, Sivix OS, Desktop widgets, Windows & motion, Sivix Files, Dock). Drag the header, resize, maximise: same behaviour as Files.
-22. The banner says *Checking GitHub…* and then *You have 0.2.0, the latest version.*, *No release has been published on GitHub yet.* or *Version X is ready to install*. With no network it says it couldn't reach GitHub. *Check for updates* re-checks.
+22. The banner says *Checking GitHub…* and then *You have 0.2.1, the latest version.*, *No release has been published on GitHub yet.* or *Version X is ready to install*. With no network it says it couldn't reach GitHub. *Check for updates* re-checks.
 23. Publish a release (by the repo owner) tagged higher than the installed version with a `SivixOS.zip` asset: the banner offers *Update*. One click: Settings closes, the desktop restarts, and `sivix.log` has `update: applying…` then `update: installed file replaced`. Afterwards Settings → banner shows the new version. Put the exe in a protected folder to see the "couldn't be put in place" message.
 24. *Sivix OS → More → Windows Settings* opens Windows' own Settings. Nothing else in Settings is a Windows page.
 25. Type `jelly`, `glass`, `github`: results appear with the category in grey; Down/Up/Enter opens one; Ctrl+K focuses the box.

@@ -322,6 +322,83 @@ impl Surface {
     }
 }
 
+/// A topmost, click-through window with no content of its own, for DWM live window
+/// copies (thumbnails). It draws nothing itself, so everything outside the copies is
+/// see-through, and the mouse passes through it to whatever is underneath.
+pub struct CopyHost {
+    pub hwnd: HWND,
+    pub rect: [i32; 4],
+}
+
+impl CopyHost {
+    pub fn create(title: &str) -> windows::core::Result<Self> {
+        unsafe {
+            let ex = WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT;
+            let r = [0, 0, 64, 64];
+            let hwnd = CreateWindowExW(
+                ex,
+                CLASS,
+                &windows::core::HSTRING::from(title),
+                WS_POPUP,
+                r[0],
+                r[1],
+                r[2] - r[0],
+                r[3] - r[1],
+                None,
+                None,
+                GetModuleHandleW(None).ok().map(|m| m.into()),
+                None,
+            )?;
+            let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+            sys::style_overlay_window(sys::raw(hwnd), true);
+            let on: i32 = 1;
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const i32 as *const _, 4);
+            Ok(Self { hwnd, rect: r })
+        }
+    }
+
+    /// Moves and sizes the window; `below` puts this one directly under that window.
+    pub fn place(&mut self, r: [i32; 4], above: Option<HWND>) {
+        self.rect = r;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(above.unwrap_or(HWND_TOPMOST)),
+                r[0],
+                r[1],
+                r[2] - r[0],
+                r[3] - r[1],
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+impl Drop for CopyHost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {

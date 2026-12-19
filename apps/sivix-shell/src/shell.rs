@@ -1322,6 +1322,9 @@ impl Shell {
                 win::set_timer(self.msg, TIMER_WINDOWS, 60);
             }
             winevents::KIND_GEOMETRY => {
+                if let Some(d) = &mut self.dragfx {
+                    d.moved(hwnd);
+                }
                 self.update_fullscreen();
                 self.update_dash_visibility();
             }

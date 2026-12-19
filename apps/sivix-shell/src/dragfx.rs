@@ -1,11 +1,12 @@
-//! The animation around an app window while it is dragged (chosen in setup).
+//! The animation of an app window while it is dragged (chosen in setup).
 //!
-//! Windows draws other apps' pixels, so nothing here can bend or scale a foreign window.
-//! Instead a small click-through overlay, just bigger than the window, draws *around* it:
-//! a glow, afterimages, a springy outline or a ring. The overlay is moved along with the
-//! window's real frame (`DWMWA_EXTENDED_FRAME_BOUNDS`) on a 16 ms timer while the drag
-//! lasts, and fades out when the user lets go. It is never screen-sized, so it can't
-//! cover the dock or the desktop clock or look like a fullscreen app to Windows.
+//! Windows draws other apps' pixels, so their real window can't be bent or scaled. What
+//! we can do is show a *live copy* of it (a DWM thumbnail, the same thing Alt+Tab uses)
+//! in a click-through window on top, and animate that copy: it lifts and grows, leaves
+//! fading copies behind, stretches and wobbles, or pops. The copy always covers the real
+//! window, so what you see is the window itself moving. A soft shadow and, for Pulse, a
+//! ring and underglow are drawn with DirectComposition in a second window just below.
+//! Resizing a window (also a "move/size" drag) is left alone.
 
 use std::time::Instant;
 
@@ -15,24 +16,21 @@ use sivix_platform::monitors::MonitorInfo;
 use sivix_platform::sys;
 use sivix_theme::motion::{Animated, Spring};
 use sivix_theme::Color;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 use crate::ui::child;
-use crate::win::{Kind, Surface};
+use crate::win::{CopyHost, Kind, Surface};
 
-/// Logical px of room around the window for glows and shadows.
-const PAD: f32 = 40.0;
-/// Logical px the overlay extends past the window on every side (room for the trail).
-const MARGIN: f32 = 150.0;
-/// Windows 11's window corner radius, logical px.
+/// Logical px of room around the window for the shadow.
+const PAD: f32 = 44.0;
 const RADIUS: f32 = 8.0;
 const GHOSTS: usize = 3;
-const GHOST_DELAY: [f32; GHOSTS] = [0.10, 0.20, 0.30];
-const GHOST_ALPHA: [f32; GHOSTS] = [1.0, 0.62, 0.34];
-/// How long the pulse ring takes to expand and fade.
+const GHOST_DELAY: [f32; GHOSTS] = [0.30, 0.20, 0.10];
+const GHOST_ALPHA: [f32; GHOSTS] = [0.22, 0.36, 0.52];
+const LIFT_SCALE: f32 = 0.035;
 const PULSE_SECS: f32 = 0.45;
-/// How far the pulse ring travels outward, logical px.
-const PULSE_TRAVEL: f32 = 22.0;
-/// A drag that has not moved for this many ticks while the button is up has ended.
 const STILL_TICKS: u32 = 45;
 
 struct Run {
@@ -40,87 +38,129 @@ struct Run {
     fx: DragFx,
     color: Color,
     scale: f32,
-    /// Window frame, physical screen px.
+    /// Visible window frame, physical screen px.
     rect: [i32; 4],
-    /// Size the layers were last drawn for.
-    drawn: (i32, i32),
-    fade: Animated,
+    start_size: (i32, i32),
+    /// Where the visible frame sits inside the window's full rect (for the copy's source).
+    src: RECT,
+    k: Animated,
     ending: bool,
-    /// Seconds since the drag began.
     t: f32,
-    /// (seconds, x, y) recent window positions, for the ghost trail.
     hist: Vec<(f32, i32, i32)>,
     still: u32,
-    /// Jelly: displacement (px) and velocity of the outline relative to the window.
     jx: (f32, f32),
     jy: (f32, f32),
     last: Instant,
 }
 
+struct Copies {
+    host: CopyHost,
+    /// Ghosts (oldest first) then the main copy, so the main one is drawn on top.
+    thumbs: Vec<isize>,
+}
+
 pub struct DragFxCtl {
-    surf: Option<Surface>,
+    fx_surf: Option<Surface>,
+    /// 0 = shadow, 1 = ring, 2 = floor glow.
     layers: Vec<Layer>,
-    /// Screen position of the overlay's top-left corner.
-    origin: (i32, i32),
+    copies: Option<Copies>,
     run: Option<Run>,
     logged: bool,
 }
 
+fn source_rect(hwnd: isize, frame: [i32; 4]) -> RECT {
+    let mut wr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(sys::hwnd(hwnd), &mut wr);
+    }
+    RECT {
+        left: frame[0] - wr.left,
+        top: frame[1] - wr.top,
+        right: frame[2] - wr.left,
+        bottom: frame[3] - wr.top,
+    }
+}
+
 impl DragFxCtl {
     pub fn new() -> Self {
-        Self {
-            surf: None,
-            layers: Vec::new(),
-            origin: (0, 0),
-            run: None,
-            logged: false,
-        }
+        Self { fx_surf: None, layers: Vec::new(), copies: None, run: None, logged: false }
     }
 
-    fn ensure_surface(&mut self, gpu: &Gpu) -> bool {
-        if self.surf.is_some() {
-            return true;
-        }
-        let first = [0, 0, 300, 200];
-        match Surface::create(gpu, "Sivix OS Drag Effect", Kind::ClickThrough, first, 1.0) {
-            Ok(s) => {
-                // Ghosts 0..3, then the main layer, then the pulse floor.
-                for _ in 0..GHOSTS + 2 {
-                    let mut l = child(gpu, &s.target.root);
-                    l.set_opacity(0.0);
-                    self.layers.push(l);
+    fn ensure_windows(&mut self, gpu: &Gpu) -> bool {
+        if self.fx_surf.is_none() {
+            match Surface::create(gpu, "Sivix OS Drag Effect", Kind::ClickThrough, [0, 0, 300, 200], 1.0) {
+                Ok(s) => {
+                    for _ in 0..3 {
+                        let mut l = child(gpu, &s.target.root);
+                        l.set_opacity(0.0);
+                        self.layers.push(l);
+                    }
+                    self.fx_surf = Some(s);
                 }
-                self.surf = Some(s);
-                true
+                Err(e) => {
+                    sivix_core::log::line(&format!("drag effect: overlay failed: {e}"));
+                    return false;
+                }
             }
-            Err(e) => {
-                sivix_core::log::line(&format!("drag effect overlay failed: {e}"));
-                false
+        }
+        if self.copies.is_none() {
+            match CopyHost::create("Sivix OS Drag Copy") {
+                Ok(host) => self.copies = Some(Copies { host, thumbs: Vec::new() }),
+                Err(e) => {
+                    sivix_core::log::line(&format!("drag effect: copy window failed: {e}"));
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn release_thumbs(&mut self) {
+        if let Some(c) = &mut self.copies {
+            for t in c.thumbs.drain(..) {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(t);
+                }
             }
         }
     }
 
-    /// A window drag started. Returns true when the effect is running (the caller then
-    /// drives `tick` on a timer).
-    pub fn begin(
-        &mut self,
-        gpu: &Gpu,
-        hwnd: isize,
-        fx: DragFx,
-        color: Color,
-        monitors: &[MonitorInfo],
-    ) -> bool {
+    /// Registers live copies of `hwnd`: ghosts (for the trail) and the main copy last.
+    fn register_thumbs(&mut self, hwnd: isize, n_ghosts: usize) -> bool {
+        self.release_thumbs();
+        let Some(c) = &mut self.copies else { return false };
+        for _ in 0..=n_ghosts {
+            match unsafe { DwmRegisterThumbnail(c.host.hwnd, HWND(hwnd as *mut _)) } {
+                Ok(t) => c.thumbs.push(t),
+                Err(e) => {
+                    sivix_core::log::line(&format!("drag effect: live copy refused: {e}"));
+                    break;
+                }
+            }
+        }
+        if c.thumbs.len() != n_ghosts + 1 {
+            for t in c.thumbs.drain(..) {
+                unsafe {
+                    let _ = DwmUnregisterThumbnail(t);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    pub fn begin(&mut self, gpu: &Gpu, hwnd: isize, fx: DragFx, color: Color, monitors: &[MonitorInfo]) -> bool {
         if fx == DragFx::Off || hwnd == 0 {
             return false;
         }
-        let Some(rect) = sys::window_frame_rect(hwnd) else {
-            return false;
-        };
+        self.finish();
+        let Some(rect) = sys::window_frame_rect(hwnd) else { return false };
         let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
-        if w < 120 || h < 60 {
+        if w < 120 || h < 60 || !self.ensure_windows(gpu) {
             return false;
         }
-        if !self.ensure_surface(gpu) {
+        let ghosts = if fx == DragFx::Ghost { GHOSTS } else { 0 };
+        if !self.register_thumbs(hwnd, ghosts) {
             return false;
         }
         let (cx, cy) = ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2);
@@ -129,14 +169,17 @@ impl DragFxCtl {
             .find(|m| cx >= m.rect[0] && cx < m.rect[2] && cy >= m.rect[1] && cy < m.rect[3])
             .or(monitors.first())
             .map_or(1.0, |m| m.scale);
-        let mut run = Run {
+        let mut k = Animated::ease(0.0, 170.0);
+        k.set_target(1.0);
+        self.run = Some(Run {
             hwnd,
             fx,
             color,
             scale,
             rect,
-            drawn: (0, 0),
-            fade: Animated::ease(0.0, 160.0),
+            start_size: (w, h),
+            src: source_rect(hwnd, rect),
+            k,
             ending: false,
             t: 0.0,
             hist: vec![(0.0, rect[0], rect[1])],
@@ -144,275 +187,272 @@ impl DragFxCtl {
             jx: (0.0, 0.0),
             jy: (0.0, 0.0),
             last: Instant::now(),
-        };
-        run.fade.set_target(1.0);
-        self.run = Some(run);
+        });
         if !self.logged {
             self.logged = true;
-            sivix_core::log::line(&format!(
-                "drag effect {:?}: first drag, window {}",
-                fx,
-                sys::describe_window(hwnd)
-            ));
+            sivix_core::log::line(&format!("drag effect {fx:?}: live copy of {}", sys::describe_window(hwnd)));
         }
-        self.redraw(gpu);
-        self.place(gpu);
-        if let Some(s) = &self.surf {
+        self.draw_layers(gpu);
+        self.apply();
+        if let Some(s) = &self.fx_surf {
             s.show(false);
         }
+        if let Some(c) = &self.copies {
+            c.host.show();
+        }
+        self.apply();
         true
     }
 
-    /// The user let go: fade out (the timer keeps calling `tick` until it is done).
     pub fn end(&mut self) {
         if let Some(r) = &mut self.run {
             r.ending = true;
-            r.fade.set_target(0.0);
+            r.k.set_target(0.0);
         }
     }
 
-    /// Advance one step. Returns false once the effect is over and the overlay is hidden.
-    pub fn tick(&mut self, gpu: &Gpu) -> bool {
-        let Some(run) = &mut self.run else {
-            return false;
-        };
+    /// The dragged window moved (location event): follow it at once.
+    pub fn moved(&mut self, hwnd: isize) {
+        let follow = self.run.as_ref().is_some_and(|r| r.hwnd == hwnd && !r.ending);
+        if follow && self.read_rect() {
+            self.apply();
+        }
+    }
+
+    /// Reads the window's frame. Returns false when the effect was cancelled (window gone
+    /// or being resized rather than moved).
+    fn read_rect(&mut self) -> bool {
+        let Some(run) = &mut self.run else { return false };
+        match sys::window_frame_rect(run.hwnd) {
+            Some(r) => {
+                if (r[2] - r[0], r[3] - r[1]) != run.start_size {
+                    // A resize, or a maximized window being restored: no effect.
+                    self.finish();
+                    return false;
+                }
+                let moved = (r[0] - run.rect[0], r[1] - run.rect[1]);
+                if moved != (0, 0) {
+                    run.still = 0;
+                    run.jx.0 -= moved.0 as f32;
+                    run.jy.0 -= moved.1 as f32;
+                }
+                run.rect = r;
+                true
+            }
+            None => {
+                self.finish();
+                false
+            }
+        }
+    }
+
+    pub fn tick(&mut self, _gpu: &Gpu) -> bool {
+        let Some(run) = &mut self.run else { return false };
         let now = Instant::now();
         let dt = now.duration_since(run.last).as_secs_f32().clamp(0.001, 0.1);
         run.last = now;
         run.t += dt;
-        if !run.ending {
-            match sys::window_frame_rect(run.hwnd) {
-                Some(r) => {
-                    let moved = (r[0] - run.rect[0], r[1] - run.rect[1]);
-                    if moved == (0, 0) && r == run.rect {
-                        run.still += 1;
-                    } else {
-                        run.still = 0;
-                    }
-                    // The outline stays where it was while the window moves away, then
-                    // springs back.
-                    run.jx.0 -= moved.0 as f32;
-                    run.jy.0 -= moved.1 as f32;
-                    run.rect = r;
-                }
-                None => {
-                    run.ending = true;
-                    run.fade.set_target(0.0);
-                }
+        let ending = run.ending;
+        let before = run.rect;
+        if !ending {
+            if !self.read_rect() {
+                return false;
             }
-            // A missed MOVESIZEEND must not leave the glow on for ever.
+            let Some(run) = &mut self.run else { return false };
+            if run.rect == before {
+                run.still += 1;
+            }
             if run.still > STILL_TICKS && !sys::left_button_down() {
                 run.ending = true;
-                run.fade.set_target(0.0);
+                run.k.set_target(0.0);
             }
         }
-        run.fade.step(dt);
-        let (x, y) = (run.rect[0], run.rect[1]);
-        run.hist.push((run.t, x, y));
-        let keep_from = run.t - 0.6;
-        run.hist.retain(|&(t, _, _)| t >= keep_from);
+        let Some(run) = &mut self.run else { return false };
+        run.k.step(dt);
+        run.hist.push((run.t, run.rect[0], run.rect[1]));
+        let keep = run.t - 0.6;
+        run.hist.retain(|&(t, _, _)| t >= keep);
         if run.fx == DragFx::Jelly {
-            let sp = Spring {
-                omega: 19.0,
-                zeta: 0.30,
-            };
-            let max = 110.0;
-            run.jx.0 = run.jx.0.clamp(-max, max);
-            run.jy.0 = run.jy.0.clamp(-max, max);
+            let sp = Spring { omega: 17.0, zeta: 0.28 };
+            let (w, h) = ((run.rect[2] - run.rect[0]) as f32, (run.rect[3] - run.rect[1]) as f32);
+            let (mx, my) = ((w * 0.12).min(110.0), (h * 0.12).min(110.0));
+            run.jx.0 = run.jx.0.clamp(-mx, mx);
+            run.jy.0 = run.jy.0.clamp(-my, my);
             run.jx = sp.step(run.jx.0, run.jx.1, dt);
             run.jy = sp.step(run.jy.0, run.jy.1, dt);
         }
-        let done = run.ending && run.fade.value() < 0.01 && !run.fade.is_moving();
-        let size = (run.rect[2] - run.rect[0], run.rect[3] - run.rect[1]);
-        let resized = size != run.drawn;
-        if done {
+        let settled = run.fx != DragFx::Jelly || (run.jx.0.abs() < 0.5 && run.jy.0.abs() < 0.5 && run.jx.1.abs() < 5.0 && run.jy.1.abs() < 5.0);
+        let ghosts_gone = run.fx != DragFx::Ghost || run.hist.iter().all(|&(_, x, y)| x == run.rect[0] && y == run.rect[1]);
+        if run.ending && run.k.value() < 0.01 && !run.k.is_moving() && settled && ghosts_gone {
             self.finish();
             return false;
         }
-        if resized {
-            self.redraw(gpu);
-        }
-        self.place(gpu);
+        self.apply();
         true
     }
 
     fn finish(&mut self) {
         self.run = None;
+        self.release_thumbs();
         for l in &mut self.layers {
             l.set_opacity(0.0);
         }
-        if let Some(s) = &self.surf {
+        if let Some(s) = &self.fx_surf {
             s.hide();
         }
-    }
-
-    /// Draws the layers' pixels for the current window size.
-    fn redraw(&mut self, gpu: &Gpu) {
-        let Some(run) = &mut self.run else { return };
-        let s = run.scale;
-        let (w, h) = (run.rect[2] - run.rect[0], run.rect[3] - run.rect[1]);
-        run.drawn = (w, h);
-        let (wl, hl) = (w as f32 / s, h as f32 / s);
-        let c = run.color;
-        let pad_px = (PAD * s).round() as i32;
-        let (lw, lh) = ((w + 2 * pad_px) as u32, (h + 2 * pad_px) as u32);
-        match run.fx {
-            DragFx::Lift => {
-                let _ = self.layers[GHOSTS].draw(gpu, lw, lh, s, |p| {
-                    // Shadow first (deeper underneath), then a soft accent glow, then a
-                    // hairline edge. All of it sits outside the window's own pixels.
-                    halo(p, wl, hl, Color::BLACK, 28.0, 28, 0.20, 2.0, 0.3);
-                    halo(p, wl, hl, c, 18.0, 18, 0.34, 2.4, 0.0);
-                    line(p, wl, hl, c.with_alpha(0.55), 1.5);
-                });
-            }
-            DragFx::Jelly => {
-                let _ = self.layers[GHOSTS].draw(gpu, lw, lh, s, |p| {
-                    halo(p, wl, hl, c, 12.0, 12, 0.30, 2.2, 0.0);
-                    line(p, wl, hl, c.with_alpha(0.75), 1.8);
-                });
-            }
-            DragFx::Pulse => {
-                let _ = self.layers[GHOSTS].draw(gpu, lw, lh, s, |p| {
-                    halo(p, wl, hl, c, 8.0, 8, 0.30, 2.0, 0.0);
-                    line(p, wl, hl, c.with_alpha(0.9), 2.0);
-                });
-                // The floor glow: a stack of capsules, brightest in the middle.
-                let fw = wl * 0.86;
-                let (fwp, fhp) = ((fw * s).ceil() as u32, (40.0 * s).ceil() as u32);
-                let _ = self.layers[GHOSTS + 1].draw(gpu, fwp, fhp, s, |p| {
-                    for i in 0..10 {
-                        let t = i as f32 / 10.0;
-                        let hh = 34.0 - t * 30.0;
-                        let inset = t * fw * 0.30;
-                        p.fill_rrect(inset, 0.0, fw - 2.0 * inset, hh, hh / 2.0, c.with_alpha(0.085));
-                    }
-                });
-            }
-            DragFx::Ghost => {
-                for k in 0..GHOSTS {
-                    let _ = self.layers[k].draw(gpu, w as u32, h as u32, s, |p| {
-                        p.fill_rrect(0.0, 0.0, wl, hl, RADIUS, c.with_alpha(0.10));
-                        p.stroke_rrect(0.0, 0.0, wl, hl, RADIUS, c.with_alpha(0.8), 1.5);
-                    });
-                }
-            }
-            DragFx::Off => {}
+        if let Some(c) = &self.copies {
+            c.host.hide();
         }
     }
 
-    /// Moves the overlay with the window, then positions, scales and fades the layers.
-    fn place(&mut self, _gpu: &Gpu) {
+    /// Shadow, ring and floor pixels for the window's size (drawn once per drag).
+    fn draw_layers(&mut self, gpu: &Gpu) {
         let Some(run) = &self.run else { return };
         let s = run.scale;
-        let (w, h) = (
-            (run.rect[2] - run.rect[0]) as f32,
-            (run.rect[3] - run.rect[1]) as f32,
-        );
-        let m = (MARGIN * s).round() as i32;
-        let ov = [
-            run.rect[0] - m,
-            run.rect[1] - m,
-            run.rect[2] + m,
-            run.rect[3] + m,
-        ];
-        self.origin = (ov[0], ov[1]);
-        if let Some(surf) = &mut self.surf {
-            if surf.rect != ov {
-                surf.place(ov);
+        let (w, h) = (run.rect[2] - run.rect[0], run.rect[3] - run.rect[1]);
+        let (wl, hl) = (w as f32 / s, h as f32 / s);
+        let pad = (PAD * s).round() as i32;
+        let (lw, lh) = ((w + 2 * pad) as u32, (h + 2 * pad) as u32);
+        let c = run.color;
+        let _ = self.layers[0].draw(gpu, lw, lh, s, |p| {
+            // A soft drop shadow, deeper below than above.
+            for i in (0..22).rev() {
+                let o = (i as f32 + 1.0) * 1.8;
+                let a = 0.11 * (1.0 - i as f32 / 22.0).powf(2.2);
+                p.fill_rrect(PAD - o, PAD - o + o * 0.45, wl + 2.0 * o, hl + 2.0 * o, RADIUS + o, Color::BLACK.with_alpha(a));
             }
+        });
+        if run.fx == DragFx::Pulse {
+            let _ = self.layers[1].draw(gpu, lw, lh, s, |p| {
+                for i in 0..6 {
+                    let o = i as f32 * 2.0;
+                    let a = 0.32 * (1.0 - i as f32 / 6.0);
+                    p.stroke_rrect(PAD - 4.0 - o, PAD - 4.0 - o, wl + 8.0 + 2.0 * o, hl + 8.0 + 2.0 * o, RADIUS + 4.0 + o, c.with_alpha(a), 2.2);
+                }
+            });
+            let fw = wl * 0.8;
+            let _ = self.layers[2].draw(gpu, (fw * s).ceil() as u32, (44.0 * s).ceil() as u32, s, |p| {
+                for i in 0..10 {
+                    let t = i as f32 / 10.0;
+                    let hh = 40.0 - t * 34.0;
+                    let inset = t * fw * 0.3;
+                    p.fill_rrect(inset, 0.0, fw - 2.0 * inset, hh, hh / 2.0, c.with_alpha(0.07));
+                }
+            });
         }
-        // The window sits at (m, m) inside the overlay.
-        let (x, y) = (m as f32, m as f32);
-        let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
-        let pad_px = (PAD * s).round();
-        let fade = run.fade.value().clamp(0.0, 1.0);
-        let (lw, lh) = (w + 2.0 * pad_px, h + 2.0 * pad_px);
-        match run.fx {
-            DragFx::Lift => {
-                let l = &mut self.layers[GHOSTS];
-                l.set_offset_f(x - pad_px, y - pad_px);
-                l.set_opacity(fade);
-            }
-            DragFx::Jelly => {
-                let stretch_x = 1.0 + (run.jx.0.abs() / w * 0.8).min(0.06);
-                let stretch_y = 1.0 + (run.jy.0.abs() / h * 0.8).min(0.06);
-                let l = &mut self.layers[GHOSTS];
-                l.set_scale(stretch_x, stretch_y, lw / 2.0, lh / 2.0);
-                l.set_offset_f(x - pad_px + run.jx.0, y - pad_px + run.jy.0);
-                l.set_opacity(fade);
-            }
+    }
+
+    /// Positions both windows, the copies and the layers for the current state.
+    fn apply(&mut self) {
+        let Some(run) = &self.run else { return };
+        let r = run.rect;
+        let s = run.scale;
+        let k = run.k.value().clamp(0.0, 1.0);
+        let (w, h) = ((r[2] - r[0]) as f32, (r[3] - r[1]) as f32);
+        let (cx, cy) = (r[0] as f32 + w / 2.0, r[1] as f32 + h / 2.0);
+
+        // Where the main copy goes, in screen px.
+        let grow = |f: f32| [cx - w * f / 2.0, cy - h * f / 2.0, cx + w * f / 2.0, cy + h * f / 2.0];
+        let main: [f32; 4] = match run.fx {
+            DragFx::Lift => grow(1.0 + LIFT_SCALE * k),
             DragFx::Pulse => {
                 let p = (run.t / PULSE_SECS).clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - p).powi(3);
-                let grow = PULSE_TRAVEL * s * ease;
-                let ring = &mut self.layers[GHOSTS];
-                ring.set_scale(
-                    (w + 2.0 * grow) / w,
-                    (h + 2.0 * grow) / h,
-                    lw / 2.0,
-                    lh / 2.0,
-                );
-                ring.set_offset_f(x - pad_px, y - pad_px);
-                ring.set_opacity((1.0 - p).powi(2) * if run.ending { fade } else { 1.0 });
-                let fw = w * 0.86;
-                let floor = &mut self.layers[GHOSTS + 1];
-                floor.set_offset_f(x + (w - fw) / 2.0, y + h - 2.0 * s);
-                floor.set_opacity(fade);
+                let pop = if run.t < 0.16 { 0.05 * (run.t / 0.16).sqrt() } else { 0.02 + 0.03 * (1.0 - (p - 0.35).max(0.0) / 0.65) };
+                grow(1.0 + pop * k)
             }
-            DragFx::Ghost => {
-                for k in 0..GHOSTS {
-                    let want = run.t - GHOST_DELAY[k];
-                    let &(_, gx, gy) = run
-                        .hist
-                        .iter()
-                        .rev()
-                        .find(|&&(t, _, _)| t <= want)
-                        .unwrap_or(&run.hist[0]);
-                    let dist = (((gx - run.rect[0]) as f32).powi(2)
-                        + ((gy - run.rect[1]) as f32).powi(2))
-                    .sqrt();
-                    // Afterimages only show once they have fallen behind, so a window
-                    // you are holding still isn't tinted.
-                    let strength = (dist / (40.0 * s)).min(1.0);
-                    let l = &mut self.layers[k];
-                    l.set_offset_f(gx as f32 - ox, gy as f32 - oy);
-                    l.set_opacity(GHOST_ALPHA[k] * strength * fade);
-                }
+            DragFx::Jelly => {
+                // The copy stretches toward the side it lags on, so it always covers the
+                // real window; overshooting the other way is the wobble.
+                let (dx, dy) = (run.jx.0, run.jy.0);
+                [r[0] as f32 + dx.min(0.0), r[1] as f32 + dy.min(0.0), r[2] as f32 + dx.max(0.0), r[3] as f32 + dy.max(0.0)]
             }
-            DragFx::Off => {}
+            _ => [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
+        };
+        let mut ghost_rects: Vec<([f32; 4], u8)> = Vec::new();
+        if run.fx == DragFx::Ghost {
+            for i in 0..GHOSTS {
+                let want = run.t - GHOST_DELAY[i];
+                let &(_, gx, gy) = run.hist.iter().rev().find(|&&(t, _, _)| t <= want).unwrap_or(&run.hist[0]);
+                let dist = (((gx - r[0]) as f32).powi(2) + ((gy - r[1]) as f32).powi(2)).sqrt();
+                let strength = (dist / (30.0 * s)).min(1.0);
+                let a = (GHOST_ALPHA[i] * strength * 255.0).round() as u8;
+                ghost_rects.push(([gx as f32, gy as f32, gx as f32 + w, gy as f32 + h], a));
+            }
+        }
+
+        // The copy window spans everything drawn this frame (plus a margin).
+        let m = 4.0;
+        let mut b = [main[0] - m, main[1] - m, main[2] + m, main[3] + m];
+        for (g, a) in &ghost_rects {
+            if *a > 0 {
+                b = [b[0].min(g[0]), b[1].min(g[1]), b[2].max(g[2]), b[3].max(g[3])];
+            }
+        }
+        let host_r = [b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32];
+
+        // Shadow/ring window under the copies.
+        let pad = (PAD * s).round();
+        let e = pad as i32 + 130;
+        let fx_r = [r[0] - e, r[1] - e, r[2] + e, r[3] + e];
+        if let Some(surf) = &mut self.fx_surf {
+            surf.place(fx_r);
+        }
+        let (fox, foy) = (fx_r[0] as f32, fx_r[1] as f32);
+        let mw = main[2] - main[0];
+        let mh = main[3] - main[1];
+        let shadow = &mut self.layers[0];
+        shadow.set_scale(mw / w, mh / h, (w + 2.0 * pad) / 2.0, (h + 2.0 * pad) / 2.0);
+        shadow.set_offset_f((main[0] + main[2]) / 2.0 - (w / 2.0 + pad) - fox, (main[1] + main[3]) / 2.0 - (h / 2.0 + pad) - foy);
+        shadow.set_opacity(k);
+        if run.fx == DragFx::Pulse {
+            let p = (run.t / PULSE_SECS).clamp(0.0, 1.0);
+            let ring = &mut self.layers[1];
+            let g = 1.0 + 0.06 * (1.0 - (1.0 - p).powi(3));
+            ring.set_scale(g, g, (w + 2.0 * pad) / 2.0, (h + 2.0 * pad) / 2.0);
+            ring.set_offset_f(r[0] as f32 - pad - fox, r[1] as f32 - pad - foy);
+            ring.set_opacity((1.0 - p).powi(2) * k);
+            let floor = &mut self.layers[2];
+            floor.set_offset_f(r[0] as f32 + w * 0.1 - fox, main[3] - 6.0 * s - foy);
+            floor.set_opacity(k);
+        }
+
+        // The copies, last so they end up on top.
+        let Some(c) = &mut self.copies else { return };
+        c.host.place(host_r, None);
+        let (hx, hy) = (host_r[0] as f32, host_r[1] as f32);
+        let to_rect = |q: [f32; 4]| RECT {
+            left: (q[0] - hx).round() as i32,
+            top: (q[1] - hy).round() as i32,
+            right: (q[2] - hx).round() as i32,
+            bottom: (q[3] - hy).round() as i32,
+        };
+        let set = |t: isize, q: [f32; 4], opacity: u8| {
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: to_rect(q),
+                rcSource: run.src,
+                opacity,
+                fVisible: (opacity > 0).into(),
+                fSourceClientAreaOnly: false.into(),
+            };
+            unsafe {
+                let _ = DwmUpdateThumbnailProperties(t, &props);
+            }
+        };
+        let n = c.thumbs.len();
+        for (i, (g, a)) in ghost_rects.iter().enumerate() {
+            if i + 1 < n {
+                set(c.thumbs[i], *g, *a);
+            }
+        }
+        if let Some(&t) = c.thumbs.last() {
+            set(t, main, 255);
         }
     }
 }
 
-/// A soft halo just outside the window edge: `n` thin rings out to `extent` logical px,
-/// fading by `power`. `sag` lets the rings hang lower than they reach upward (a shadow).
-fn halo(p: &mut sivix_compositor::Painter, wl: f32, hl: f32, c: Color, extent: f32, n: usize, peak: f32, power: f32, sag: f32) {
-    let step = extent / n as f32;
-    for i in (0..n).rev() {
-        let o = (i as f32 + 1.0) * step;
-        let a = peak * (1.0 - i as f32 / n as f32).powf(power);
-        p.stroke_rrect(
-            PAD - o,
-            PAD - o,
-            wl + 2.0 * o,
-            hl + 2.0 * o + o * sag,
-            RADIUS + o,
-            c.with_alpha(a),
-            step * 1.35,
-        );
+impl Drop for DragFxCtl {
+    fn drop(&mut self) {
+        self.release_thumbs();
     }
-}
-
-/// A thin line hugging the outside of the window edge.
-fn line(p: &mut sivix_compositor::Painter, wl: f32, hl: f32, c: Color, width: f32) {
-    p.stroke_rrect(
-        PAD - width,
-        PAD - width,
-        wl + 2.0 * width,
-        hl + 2.0 * width,
-        RADIUS + width,
-        c,
-        width,
-    );
 }
