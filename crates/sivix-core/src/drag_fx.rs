@@ -46,7 +46,7 @@ impl DragFx {
         match self {
             DragFx::Lift => "Lift and glow",
             DragFx::Ghost => "Ghost trail",
-            DragFx::Jelly => "Jelly wobble",
+            DragFx::Jelly => "Long drift",
             DragFx::Pulse => "Pulse and underglow",
             DragFx::Off => "No animation",
         }
@@ -56,7 +56,7 @@ impl DragFx {
         match self {
             DragFx::Lift => "A red edge glow and a deeper shadow fade in while you hold a window.",
             DragFx::Ghost => "Soft red afterimages trail behind the window and vanish when you stop.",
-            DragFx::Jelly => "A springy outline lags behind the window and wobbles back into place.",
+            DragFx::Jelly => "The window stretches out behind you as you drag, then glides back with no bounce.",
             DragFx::Pulse => "A ring pops out from the edge, then a red glow follows along beneath.",
             DragFx::Off => "Windows move exactly like they do in Windows.",
         }

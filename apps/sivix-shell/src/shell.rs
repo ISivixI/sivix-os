@@ -292,6 +292,9 @@ impl Shell {
         if let Some(w) = &mut self.widgets {
             moving |= w.step(dt);
         }
+        if let Some(d) = &mut self.dragfx {
+            moving |= d.tick(&self.gpu);
+        }
         self.commit();
         let work = ((now_seconds() - now) * 1000.0) as f32;
         self.stats
@@ -1322,8 +1325,11 @@ impl Shell {
                 win::set_timer(self.msg, TIMER_WINDOWS, 60);
             }
             winevents::KIND_GEOMETRY => {
-                if let Some(d) = &mut self.dragfx {
+                if let Some(d) = self.dragfx.as_mut().filter(|d| d.active()) {
+                    // Mid-drag: just follow the window; the rest waits for the drop.
                     d.moved(hwnd);
+                    self.commit();
+                    return;
                 }
                 self.update_fullscreen();
                 self.update_dash_visibility();
@@ -1351,7 +1357,8 @@ impl Shell {
         let color = self.pal.accent;
         let ctl = self.dragfx.get_or_insert_with(crate::dragfx::DragFxCtl::new);
         if ctl.begin(&self.gpu, hwnd, fx, color, &self.monitors) {
-            win::set_timer(self.msg, TIMER_DRAGFX, 16);
+            // Animated on the frame clock, at the monitor's refresh rate.
+            self.kick();
         }
     }
 

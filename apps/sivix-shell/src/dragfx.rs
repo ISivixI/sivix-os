@@ -51,6 +51,10 @@ struct Run {
     jx: (f32, f32),
     jy: (f32, f32),
     last: Instant,
+    /// Margins (physical px) of the copy window and the shadow window around the
+    /// window; both are sized once per drag and only moved after that.
+    host_m: i32,
+    fx_m: i32,
 }
 
 struct Copies {
@@ -187,21 +191,38 @@ impl DragFxCtl {
             jx: (0.0, 0.0),
             jy: (0.0, 0.0),
             last: Instant::now(),
+            host_m: match fx {
+                DragFx::Ghost => (380.0 * scale).round() as i32,
+                DragFx::Jelly => (w.max(h) as f32 * 0.3).round() as i32 + 16,
+                _ => (140.0 * scale).round() as i32,
+            },
+            fx_m: match fx {
+                DragFx::Jelly => (w.max(h) as f32 * 0.3).round() as i32 + (PAD * scale).round() as i32 + 16,
+                _ => ((PAD + 130.0) * scale).round() as i32,
+            },
         });
         if !self.logged {
             self.logged = true;
             sivix_core::log::line(&format!("drag effect {fx:?}: live copy of {}", sys::describe_window(hwnd)));
         }
         self.draw_layers(gpu);
-        self.apply();
-        if let Some(s) = &self.fx_surf {
+        let (hm, fm) = self.run.as_ref().map_or((0, 0), |r| (r.host_m, r.fx_m));
+        if let Some(s) = &mut self.fx_surf {
+            s.place([rect[0] - fm, rect[1] - fm, rect[2] + fm, rect[3] + fm]);
             s.show(false);
         }
+        if let Some(c) = &mut self.copies {
+            c.host.place([rect[0] - hm, rect[1] - hm, rect[2] + hm, rect[3] + hm], None);
+        }
+        self.apply();
         if let Some(c) = &self.copies {
             c.host.show();
         }
-        self.apply();
         true
+    }
+
+    pub fn active(&self) -> bool {
+        self.run.is_some()
     }
 
     pub fn end(&mut self) {
@@ -233,8 +254,8 @@ impl DragFxCtl {
                 let moved = (r[0] - run.rect[0], r[1] - run.rect[1]);
                 if moved != (0, 0) {
                     run.still = 0;
-                    run.jx.0 -= moved.0 as f32;
-                    run.jy.0 -= moved.1 as f32;
+                    run.jx.0 -= moved.0 as f32 * 1.6;
+                    run.jy.0 -= moved.1 as f32 * 1.6;
                 }
                 run.rect = r;
                 true
@@ -273,9 +294,10 @@ impl DragFxCtl {
         let keep = run.t - 0.6;
         run.hist.retain(|&(t, _, _)| t >= keep);
         if run.fx == DragFx::Jelly {
-            let sp = Spring { omega: 17.0, zeta: 0.28 };
+            // "Long drift": a big, slow trail while held that melts back with no bounce.
+            let sp = if run.ending { Spring { omega: 10.0, zeta: 1.0 } } else { Spring { omega: 9.0, zeta: 0.8 } };
             let (w, h) = ((run.rect[2] - run.rect[0]) as f32, (run.rect[3] - run.rect[1]) as f32);
-            let (mx, my) = ((w * 0.12).min(110.0), (h * 0.12).min(110.0));
+            let (mx, my) = (w * 0.3, h * 0.3);
             run.jx.0 = run.jx.0.clamp(-mx, mx);
             run.jy.0 = run.jy.0.clamp(-my, my);
             run.jx = sp.step(run.jx.0, run.jx.1, dt);
@@ -380,22 +402,15 @@ impl DragFxCtl {
             }
         }
 
-        // The copy window spans everything drawn this frame (plus a margin).
-        let m = 4.0;
-        let mut b = [main[0] - m, main[1] - m, main[2] + m, main[3] + m];
-        for (g, a) in &ghost_rects {
-            if *a > 0 {
-                b = [b[0].min(g[0]), b[1].min(g[1]), b[2].max(g[2]), b[3].max(g[3])];
-            }
-        }
-        let host_r = [b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32];
-
-        // Shadow/ring window under the copies.
+        // Both windows keep their size for the whole drag and just follow the window.
         let pad = (PAD * s).round();
-        let e = pad as i32 + 130;
-        let fx_r = [r[0] - e, r[1] - e, r[2] + e, r[3] + e];
+        let (hm, fm) = (run.host_m, run.fx_m);
+        let host_r = [r[0] - hm, r[1] - hm, r[2] + hm, r[3] + hm];
+        let fx_r = [r[0] - fm, r[1] - fm, r[2] + fm, r[3] + fm];
         if let Some(surf) = &mut self.fx_surf {
-            surf.place(fx_r);
+            if surf.rect[0] != fx_r[0] || surf.rect[1] != fx_r[1] {
+                surf.move_to(fx_r[0], fx_r[1]);
+            }
         }
         let (fox, foy) = (fx_r[0] as f32, fx_r[1] as f32);
         let mw = main[2] - main[0];
@@ -418,7 +433,9 @@ impl DragFxCtl {
 
         // The copies, last so they end up on top.
         let Some(c) = &mut self.copies else { return };
-        c.host.place(host_r, None);
+        if c.host.rect[0] != host_r[0] || c.host.rect[1] != host_r[1] {
+            c.host.move_to(host_r[0], host_r[1]);
+        }
         let (hx, hy) = (host_r[0] as f32, host_r[1] as f32);
         let to_rect = |q: [f32; 4]| RECT {
             left: (q[0] - hx).round() as i32,

@@ -26,6 +26,7 @@ mod dash;
 mod dragfx;
 mod dragfx_preview;
 mod files_preview;
+mod firstrun;
 mod grab;
 mod kbhook;
 mod overlay;
@@ -405,6 +406,10 @@ fn run_shell() -> i32 {
     // First run: introduce Sivix OS and ask the few questions that matter. Nothing has
     // been changed yet, so closing setup simply leaves Windows as it is.
     if !cfg.setup_done {
+        // Mirage goes first, alone and maximized; Sivix OS setup follows when it's done.
+        bundled::ensure_installed(MIRAGE_SHA256);
+        let accent = sivix_theme::accent_by_name(&format!("{:?}", cfg.appearance.accent).to_lowercase()).to_hex();
+        firstrun::run_mirage_setup(MIRAGE_SHA256, accent, "auto");
         match setup::run(&cfg, MIRAGE_SHA256) {
             setup::Outcome::Finished(c) => cfg = *c,
             setup::Outcome::Cancelled => {

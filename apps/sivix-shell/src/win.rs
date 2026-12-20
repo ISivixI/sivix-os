@@ -268,6 +268,15 @@ impl Surface {
         }
     }
 
+    /// Moves without resizing or restacking: the cheap call, for every frame.
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        let (w, h) = (self.w(), self.h());
+        self.rect = [x, y, x + w, y + h];
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+    }
+
     pub fn show(&self, activate: bool) {
         unsafe {
             let _ = ShowWindow(
@@ -362,7 +371,16 @@ impl CopyHost {
         }
     }
 
-    /// Moves and sizes the window; `below` puts this one directly under that window.
+    /// Moves without resizing or restacking: the cheap call, for every frame.
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        let (w, h) = (self.rect[2] - self.rect[0], self.rect[3] - self.rect[1]);
+        self.rect = [x, y, x + w, y + h];
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+    }
+
+    /// Moves, sizes and puts the window on top (or just under `above`).
     pub fn place(&mut self, r: [i32; 4], above: Option<HWND>) {
         self.rect = r;
         unsafe {

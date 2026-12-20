@@ -57,7 +57,7 @@ pub const ENTRIES: &[Entry] = &[
     // ---- Windows & motion ----
     run("windows", "Dragging a window", "Drag animation: Lift and glow", "A red edge glow and a deeper shadow fade in while you hold a window. The default.", "drag-fx:lift", "window drag move animation effect glow shadow lift"),
     run("windows", "Dragging a window", "Drag animation: Ghost trail", "Soft red afterimages trail behind the window and vanish when you stop.", "drag-fx:ghost", "window drag move animation effect trail ghost afterimage blur"),
-    run("windows", "Dragging a window", "Drag animation: Jelly wobble", "A springy outline lags behind the window and wobbles back into place.", "drag-fx:jelly", "window drag move animation effect jelly wobble spring"),
+    run("windows", "Dragging a window", "Drag animation: Long drift", "The window stretches out behind you as you drag, then glides back with no bounce.", "drag-fx:jelly", "window drag move animation effect jelly wobble spring"),
     run("windows", "Dragging a window", "Drag animation: Pulse and underglow", "A ring pops out from the edge, then a red glow follows along beneath the window.", "drag-fx:pulse", "window drag move animation effect pulse ring underglow"),
     run("windows", "Dragging a window", "Drag animation: None", "Windows move exactly like they do in Windows.", "drag-fx:off", "window drag move animation effect off none disable"),
     // ---- Sivix Files ----

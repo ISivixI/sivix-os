@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn finds_by_keyword_and_is_case_insensitive() {
         assert!(titles("GITHUB").contains(&"Check for updates"));
-        assert!(titles("jelly").contains(&"Drag animation: Jelly wobble"));
+        assert!(titles("jelly").contains(&"Drag animation: Long drift"));
     }
 
     #[test]
