@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 sivix-core.workspace = true
+sivix-dualboot.workspace = true
 sivix-theme.workspace = true
 sivix-platform.workspace = true
 sivix-compositor.workspace = true

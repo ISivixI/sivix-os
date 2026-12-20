@@ -37,6 +37,12 @@ pub const WM_RESTART_SHELL: u32 = WM_APP + 9;
 pub const WM_SUPER: u32 = WM_APP + 10;
 /// A widgets worker thread (weather, media) has something new.
 pub const WM_WIDGETS: u32 = WM_APP + 11;
+/// The Linux desktop finished starting (wparam 1) or failed (0).
+pub const WM_LINUX: u32 = WM_APP + 12;
+/// `SivixOS.exe --linux` (the Linux Desktop shortcut): open the Linux desktop.
+pub const WM_OPEN_LINUX: u32 = WM_APP + 13;
+/// Linux menu worker finished: wParam 0/1 = start failed/ok, 2/3 = pause ok/failed, 4/5 = not running/running.
+pub const WM_LINUX_POWER: u32 = WM_APP + 14;
 
 pub const TIMER_CLOCK: usize = 1;
 pub const TIMER_WINDOWS: usize = 2;
@@ -49,6 +55,8 @@ pub const TIMER_WIDGETS: usize = 7;
 pub const TIMER_FULLSCREEN: usize = 8;
 /// Drives the glow/trail drawn around a dragged app window.
 pub const TIMER_DRAGFX: usize = 9;
+/// While Linux is full screen: keeps Remote Desktop's own connection bar hidden.
+pub const TIMER_LINUXBAR: usize = 10;
 
 const CLASS: PCWSTR = w!("SivixShellSurface");
 

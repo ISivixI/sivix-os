@@ -24,6 +24,7 @@ use crate::calendar::{self, CalendarPop};
 use crate::dash::{Click, Dash, SHOW_APPS};
 use crate::grab::Grabber;
 use crate::kbhook;
+use crate::linuxmenu::{self, LinuxPop};
 use crate::overlay::Overlay;
 use crate::quicksettings::{self, HeaderBtn, QuickSettings, SliderKind, ToggleKind};
 use crate::services::{Req, Services, SystemState, What};
@@ -39,6 +40,7 @@ const ABN_FULLSCREENAPP: usize = 2;
 enum Pop {
     Quick,
     Calendar,
+    Linux,
 }
 
 pub struct Shell {
@@ -50,6 +52,7 @@ pub struct Shell {
     bars: Vec<TopBar>,
     qs: QuickSettings,
     cal: CalendarPop,
+    linux_menu: LinuxPop,
     open_pop: Option<(Pop, usize)>,
     qs_dirty: bool,
     dash: Option<Dash>,
@@ -70,8 +73,15 @@ pub struct Shell {
     owns_taskbar: bool,
     taskbar_created: u32,
     fullscreen_monitor: Option<isize>,
+    /// Linux is full screen: it's the whole computer. Bars, Dash, hot corner and the
+    /// Windows-key hook are out of the way, and other monitors are blacked out.
+    linux_mode: bool,
+    linux_mode_applied: bool,
+    linux_cover: Option<crate::linux::Cover>,
     dragfx: Option<crate::dragfx::DragFxCtl>,
     status_key: Vec<&'static str>,
+    /// Floating "Switch to Windows" button over the Linux desktop.
+    linux_pill: Option<crate::linux::Pill>,
 }
 
 fn palette_for(cfg: &Config, system_dark: bool) -> Palette {
@@ -109,6 +119,7 @@ impl Shell {
         }
         let qs = QuickSettings::new(&gpu)?;
         let cal = CalendarPop::new(&gpu)?;
+        let linux_menu = LinuxPop::new(&gpu)?;
         let dash = if dash_on {
             monitors
                 .first()
@@ -136,6 +147,7 @@ impl Shell {
             bars,
             qs,
             cal,
+            linux_menu,
             open_pop: None,
             qs_dirty: true,
             dash,
@@ -159,8 +171,12 @@ impl Shell {
             owns_taskbar,
             taskbar_created: taskbar::taskbar_created_message(),
             fullscreen_monitor: None,
+            linux_mode: false,
+            linux_mode_applied: false,
+            linux_cover: None,
             dragfx: None,
             status_key: Vec::new(),
+            linux_pill: None,
         };
         shell.register_notifications();
         shell.show_bars();
@@ -175,6 +191,28 @@ impl Shell {
         shell.start_widgets();
         if shell.cfg.debug.frame_overlay {
             shell.toggle_overlay();
+        }
+        crate::linux::set_wslg(shell.cfg.linux_wslg);
+        shell.linux_menu.native = !shell.cfg.linux_wsl;
+        shell.ensure_linux_pill();
+        if shell.cfg.linux_wsl && shell.cfg.linux_paused {
+            shell.linux_menu.status = linuxmenu::Status::Paused;
+        }
+        // Setup recorded which Linux was wanted: offer to install it, once. The answer
+        // clears it either way, so it never asks twice.
+        if !shell.cfg.linux_wsl && !shell.cfg.linux_distro.is_empty() && !shell.cfg.linux_installed {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .args(["--dualboot-offer", &shell.cfg.linux_distro])
+                    .spawn();
+            }
+        }
+        // The Linux inside Windows opens by itself once per sign-in, so it's there on
+        // arrival (unless it's paused: then nothing starts WSL until asked). The Linux on
+        // its own partition is a restart away and never starts anything here.
+        if shell.cfg.linux_wsl && crate::linux::installed() && !shell.cfg.linux_paused && crate::linux::first_open_this_session() {
+            log::line("linux: opening the Linux desktop for this sign-in");
+            shell.open_linux();
         }
         let _ = shell.gpu.commit();
         log::line(&format!(
@@ -227,7 +265,7 @@ impl Shell {
         for b in &mut self.bars {
             b.draw_all(&self.gpu, &self.pal, &self.state, &clock);
             // A rebuild (display change, settings) must not bring the bar back over a fullscreen app.
-            b.fullscreen_hidden = self.fullscreen_monitor == Some(b.monitor.handle);
+            b.fullscreen_hidden = self.linux_mode || self.fullscreen_monitor == Some(b.monitor.handle);
             if !b.fullscreen_hidden {
                 b.surf.show(false);
             }
@@ -283,6 +321,7 @@ impl Shell {
         }
         moving |= self.qs.step(&self.gpu, dt);
         moving |= self.cal.step(dt);
+        moving |= self.linux_menu.step(&self.gpu, &self.pal, dt);
         if let Some(d) = &mut self.dash {
             moving |= d.step(dt);
         }
@@ -342,6 +381,7 @@ impl Shell {
         if msg == WM_MOUSEACTIVATE
             && h != self.qs.pop.surf.hwnd
             && h != self.cal.pop.surf.hwnd
+            && h != self.linux_menu.pop.surf.hwnd
             && Some(h) != act_hwnd
         {
             return Some(LRESULT(MA_NOACTIVATE as isize));
@@ -352,6 +392,9 @@ impl Shell {
         if self.widgets.as_ref().is_some_and(|w| w.surf.hwnd == h) {
             return self.handle_widgets(msg, wp, lp);
         }
+        if self.linux_pill.as_ref().is_some_and(|p| p.surf.hwnd == h) {
+            return self.handle_linux_pill(msg);
+        }
         if let Some(i) = self.bars.iter().position(|b| b.surf.hwnd == h) {
             return self.handle_bar(i, msg, wp, lp);
         }
@@ -360,6 +403,9 @@ impl Shell {
         }
         if h == self.cal.pop.surf.hwnd {
             return self.handle_cal(msg, wp, lp);
+        }
+        if h == self.linux_menu.pop.surf.hwnd {
+            return self.handle_linux_menu(msg, wp, lp);
         }
         if let Some(d) = &self.dash {
             if h == d.surf.hwnd {
@@ -392,6 +438,9 @@ impl Shell {
             WM_TIMER => self.on_timer(wp.0),
             WM_HOTKEY if wp.0 as i32 == HOTKEY_OVERLAY => self.toggle_overlay(),
             WM_SUPER => self.toggle_activities(),
+            WM_LINUX => self.on_linux_result(wp.0 != 0),
+            WM_LINUX_POWER => self.on_linux_power(wp.0),
+            WM_OPEN_LINUX => self.open_linux(),
             WM_WIDGETS => {
                 if let Some(w) = &mut self.widgets {
                     w.on_worker(&self.gpu);
@@ -500,7 +549,293 @@ impl Shell {
             Part::Activities => self.toggle_activities(),
             Part::Clock => self.toggle_pop(Pop::Calendar, i),
             Part::Status => self.toggle_pop(Pop::Quick, i),
+            Part::Linux => self.toggle_pop(Pop::Linux, i),
         }
+    }
+
+    // ------------------------------------------------------------------------------
+    // Linux desktop
+    // ------------------------------------------------------------------------------
+
+    fn ensure_linux_pill(&mut self) {
+        if self.linux_pill.is_some() || !crate::linux::installed() {
+            return;
+        }
+        let mon = self.monitors.iter().find(|m| m.primary).or(self.monitors.first()).cloned();
+        if let Some(m) = mon {
+            self.linux_pill = crate::linux::Pill::new(&self.gpu, &m).ok();
+        }
+    }
+
+    /// Bring up Linux (starting it if needed); the pill says "Starting Linux…" meanwhile.
+    fn open_linux(&mut self) {
+        self.close_popovers();
+        self.launch_linux();
+    }
+
+    /// Opening Linux always un-pauses it. The Linux menu shows its spinner while it boots.
+    fn launch_linux(&mut self) {
+        if self.cfg.linux_paused {
+            self.cfg.linux_paused = false;
+            self.cfg.save();
+        }
+        self.ensure_linux_pill();
+        let msg = self.msg.0 as isize;
+        let starting = crate::linux::open(move |ok| unsafe {
+            let _ = PostMessageW(Some(HWND(msg as *mut _)), WM_LINUX, WPARAM(ok as usize), LPARAM(0));
+        });
+        if starting {
+            self.linux_set(linuxmenu::Status::Starting, "");
+            if let Some(p) = &mut self.linux_pill {
+                p.set(&self.gpu, crate::linux::PillMode::Starting, now_seconds());
+            }
+        }
+        self.commit();
+    }
+
+    fn on_linux_result(&mut self, ok: bool) {
+        if ok {
+            self.linux_set(linuxmenu::Status::Running, "");
+            if self.open_pop.is_some_and(|(p, _)| p == Pop::Linux) {
+                self.close_popovers();
+            }
+        } else {
+            let e = crate::linux::take_error();
+            let note = if e.is_empty() { "Linux didn't start." } else { &e };
+            self.linux_set(linuxmenu::Status::Paused, note);
+            if let Some(p) = &mut self.linux_pill {
+                p.set(&self.gpu, crate::linux::PillMode::Hidden, now_seconds());
+            }
+        }
+        self.update_linux_pill();
+    }
+
+    fn linux_set(&mut self, st: linuxmenu::Status, note: &str) {
+        self.linux_menu.set(&self.gpu, &self.pal, st, note);
+        self.kick_if(true);
+    }
+
+    /// Runs `f` on a worker thread and posts its answer back as WM_LINUX_POWER.
+    fn linux_worker(&self, f: impl FnOnce() -> usize + Send + 'static) {
+        let msg = self.msg.0 as isize;
+        let _ = std::thread::Builder::new().name("sivix-linux-power".into()).spawn(move || {
+            let k = f();
+            unsafe {
+                let _ = PostMessageW(Some(HWND(msg as *mut _)), WM_LINUX_POWER, WPARAM(k), LPARAM(0));
+            }
+        });
+    }
+
+    /// When the menu opens: ask WSL whether Linux is running (`wsl --list --running` only
+    /// reads state, it never wakes the VM). Skipped while paused or busy.
+    fn refresh_linux_status(&mut self) {
+        use linuxmenu::Status;
+        if !self.cfg.linux_wsl {
+            // Reading the firmware needs an elevated token, which the shell hasn't got, so
+            // the dot goes by what "Check what this PC can do" found last.
+            let status = if self.cfg.linux_installed { Status::Running } else { Status::Paused };
+            if self.linux_menu.status != status {
+                let note = if self.cfg.linux_installed {
+                    String::new()
+                } else {
+                    "No Linux is installed yet. Settings → Linux.".to_string()
+                };
+                self.linux_set(status, &note);
+            }
+            return;
+        }
+        if self.cfg.linux_paused || matches!(self.linux_menu.status, Status::Starting | Status::Stopping) {
+            return;
+        }
+        self.linux_worker(|| match crate::linux::is_running() {
+            Some(true) => 5,
+            Some(false) => 4,
+            None => 6,
+        });
+    }
+
+    fn on_linux_power(&mut self, k: usize) {
+        use linuxmenu::Status::*;
+        let err = |fallback: &str| {
+            let e = crate::linux::take_error();
+            if e.is_empty() { fallback.to_string() } else { e }
+        };
+        log::line(&format!("linux menu: worker result {k}"));
+        match k {
+            0 => self.linux_set(Paused, &err("Linux didn't start.")),
+            1 => self.linux_set(Running, ""),
+            2 => {
+                self.cfg.linux_paused = true;
+                self.cfg.save();
+                self.linux_set(Paused, "");
+                self.update_linux_pill();
+            }
+            3 => self.linux_set(Running, &err("Linux couldn't be paused.")),
+            4 | 5 if !matches!(self.linux_menu.status, Starting | Stopping) => {
+                self.linux_set(if k == 5 { Running } else { Paused }, "")
+            }
+            6 => {
+                let st = self.linux_menu.status;
+                self.linux_set(st, &err("WSL isn't available."))
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_linux_menu(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        use linuxmenu::{Action, Status};
+        let (x, y) = win::mouse_xy(lp);
+        match msg {
+            WM_ACTIVATE | WM_REACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+                self.close_pop(Pop::Linux)
+            }
+            WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => self.close_pop(Pop::Linux),
+            WM_MOUSEMOVE => {
+                let s = self.linux_menu.on_move(x, y);
+                self.kick_if(s);
+            }
+            WM_MOUSELEAVE => {
+                let s = self.linux_menu.on_leave();
+                self.kick_if(s);
+            }
+            WM_LBUTTONDOWN => {
+                if self.linux_menu.outside(x, y) {
+                    self.close_popovers();
+                } else {
+                    self.linux_menu.on_down(x, y);
+                }
+            }
+            WM_LBUTTONUP => match self.linux_menu.on_up(x, y) {
+                // Linux on its own partition: both rows hand the machine over, one by
+                // hibernating Windows and one by restarting it.
+                Some(a) if !self.cfg.linux_wsl => {
+                    self.close_pop(Pop::Linux);
+                    self.native_switch(a == Action::Switch);
+                }
+                // Running: switch right away. Paused: boot it, spinner in the item, switch when ready.
+                Some(Action::Switch) if self.linux_menu.status == Status::Running => self.open_linux(),
+                Some(Action::Switch) => self.launch_linux(),
+                Some(Action::Toggle) if self.linux_menu.status == Status::Running => {
+                    self.linux_set(Status::Stopping, "");
+                    self.linux_worker(|| match crate::linux::pause() {
+                        Ok(()) => 2,
+                        Err(e) => {
+                            crate::linux::set_error(&e);
+                            3
+                        }
+                    });
+                }
+                Some(Action::Toggle) => {
+                    self.cfg.linux_paused = false;
+                    self.cfg.save();
+                    self.linux_set(Status::Starting, "");
+                    self.linux_worker(|| match crate::linux::resume() {
+                        Ok(()) => 1,
+                        Err(e) => {
+                            crate::linux::set_error(&e);
+                            0
+                        }
+                    });
+                }
+                None => {}
+            },
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
+    }
+
+    /// Hands the machine to the Linux installed on its own partition. The work is done by
+    /// a second copy of the shell, because it needs administrator rights and this one
+    /// hasn't got them; it asks for them itself.
+    fn native_switch(&mut self, hibernate: bool) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--dualboot-switch").arg("--for-real");
+        if !hibernate {
+            cmd.arg("--restart");
+        }
+        match cmd.spawn() {
+            Ok(_) => log::line(&format!(
+                "linux menu: switching to the installed Linux ({})",
+                if hibernate { "hibernate" } else { "restart" }
+            )),
+            Err(e) => {
+                self.linux_set(linuxmenu::Status::Running, "Sivix couldn't start the switch.");
+                log::line(&format!("linux menu: couldn't start the switch: {e}"));
+            }
+        }
+    }
+
+    /// Runs on the foreground poll: the pill shows over Linux and hides over Windows.
+    fn update_linux_pill(&mut self) {
+        use crate::linux::PillMode;
+        if self.linux_pill.is_none() {
+            return;
+        }
+        let now = now_seconds();
+        let on_linux = crate::linux::is_linux_window(sys::foreground());
+        if on_linux != self.linux_mode {
+            self.set_linux_mode(on_linux);
+        }
+        let Some(p) = &mut self.linux_pill else { return };
+        let mode = if on_linux {
+            PillMode::ToWindows
+        } else if p.mode == PillMode::Starting && now - p.since < 90.0 {
+            PillMode::Starting
+        } else {
+            PillMode::Hidden
+        };
+        if mode != p.mode {
+            log::line(&format!("linux pill: {}", match mode {
+                PillMode::Hidden => "hidden",
+                PillMode::Starting => "starting",
+                PillMode::ToWindows => "switch to windows",
+            }));
+        }
+        p.set(&self.gpu, mode, now);
+    }
+
+    /// Linux in front: nothing of Windows' look or shortcuts stays. Everything comes back
+    /// the moment Linux isn't the foreground window (the Switch to Windows pill).
+    fn set_linux_mode(&mut self, on: bool) {
+        self.linux_mode = on;
+        log::line(if on { "linux: full screen, Windows features off" } else { "linux: left, Windows features back" });
+        kbhook::suspend(on);
+        let renice = !self.cfg.linux_paused && self.linux_menu.status != linuxmenu::Status::Stopping;
+        crate::linux::boost(on, renice);
+        if on {
+            self.close_popovers();
+            self.close_activities(false);
+            let skip = crate::linux::monitor();
+            self.linux_cover = Some(crate::linux::Cover::new(&self.gpu, &self.monitors, skip));
+            crate::linux::hide_connection_bar();
+            win::set_timer(self.msg, TIMER_LINUXBAR, 150);
+        } else {
+            self.linux_cover = None;
+            win::kill_timer(self.msg, TIMER_LINUXBAR);
+        }
+        self.update_fullscreen();
+        self.commit();
+    }
+
+    fn handle_linux_pill(&mut self, msg: u32) -> Option<LRESULT> {
+        use crate::linux::PillMode;
+        let p = self.linux_pill.as_mut()?;
+        match msg {
+            WM_MOUSEMOVE => p.set_hover(&self.gpu, true),
+            WM_MOUSELEAVE => p.set_hover(&self.gpu, false),
+            WM_LBUTTONUP if p.mode == PillMode::ToWindows => {
+                crate::linux::hide();
+                p.set(&self.gpu, PillMode::Hidden, now_seconds());
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {}
+            _ => return None,
+        }
+        self.commit();
+        Some(LRESULT(0))
     }
 
     /// Quick Settings' right edge lines up with the status area's right edge (GNOME).
@@ -542,11 +877,18 @@ impl Shell {
                 self.cal.pop.bar = bar;
                 self.cal.pop.open(prev)
             }
+            Pop::Linux => {
+                let (ax, _) = self.bars[bar].anchor(Part::Linux);
+                self.linux_menu.layout(&self.gpu, &self.pal, &mon, bottom, ax);
+                self.linux_menu.pop.bar = bar;
+                self.refresh_linux_status();
+                self.linux_menu.pop.open(prev)
+            }
         };
-        let part = if which == Pop::Quick {
-            Part::Status
-        } else {
-            Part::Clock
+        let part = match which {
+            Pop::Quick => Part::Status,
+            Pop::Calendar => Part::Clock,
+            Pop::Linux => Part::Linux,
         };
         let s = self.bars[bar].set_active(Some(part));
         self.open_pop = Some((which, bar));
@@ -559,6 +901,7 @@ impl Shell {
         let s = match which {
             Pop::Quick => self.qs.pop.close(),
             Pop::Calendar => self.cal.pop.close(),
+            Pop::Linux => self.linux_menu.pop.close(),
         };
         let mut started = s;
         if self.open_pop.map(|(p, _)| p) == Some(which) {
@@ -573,6 +916,7 @@ impl Shell {
     fn close_popovers(&mut self) {
         let mut s = self.qs.pop.close();
         s |= self.cal.pop.close();
+        s |= self.linux_menu.pop.close();
         for b in &mut self.bars {
             s |= b.set_active(None);
         }
@@ -760,7 +1104,7 @@ impl Shell {
     // ------------------------------------------------------------------------------
 
     fn watch_hot_corner(&mut self, bar: usize, x: i32, y: i32) {
-        let on = self.cfg.layout.overview && self.cfg.layout.hot_corner;
+        let on = self.cfg.layout.overview && self.cfg.layout.hot_corner && !self.linux_mode;
         if on && x <= 1 && y <= 1 && self.bars[bar].monitor.primary {
             if !self.corner_latched {
                 // A short pause, so brushing past the corner doesn't open it.
@@ -1192,6 +1536,7 @@ impl Shell {
         let Some(d) = self.dash.as_ref() else { return };
         let fs = self.fullscreen_monitor == Some(d.monitor.handle);
         let want = !fs
+            && !self.linux_mode
             && match self.cfg.dash.mode {
                 DashMode::Always => true,
                 DashMode::OverviewOnly => false,
@@ -1368,16 +1713,17 @@ impl Shell {
             use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
             unsafe { MonitorFromWindow(sys::hwnd(fg), MONITOR_DEFAULTTONEAREST).0 as isize }
         });
-        if fs == self.fullscreen_monitor {
+        if fs == self.fullscreen_monitor && self.linux_mode == self.linux_mode_applied {
             return;
         }
         self.fullscreen_monitor = fs;
+        self.linux_mode_applied = self.linux_mode;
         log::line(&match fs {
             Some(_) => format!("fullscreen app in front, hiding top bar: {}", sys::describe_window(fg)),
             None => "no fullscreen app, top bar back".to_string(),
         });
         for b in &mut self.bars {
-            let hide = fs == Some(b.monitor.handle);
+            let hide = self.linux_mode || fs == Some(b.monitor.handle);
             if hide != b.fullscreen_hidden {
                 b.fullscreen_hidden = hide;
                 if hide {
@@ -1393,7 +1739,11 @@ impl Shell {
     fn on_timer(&mut self, id: usize) {
         match id {
             TIMER_CLOCK => self.tick_clock(),
-            TIMER_FULLSCREEN => self.update_fullscreen(),
+            TIMER_FULLSCREEN => {
+                self.update_fullscreen();
+                self.update_linux_pill();
+            }
+            TIMER_LINUXBAR => crate::linux::hide_connection_bar(),
             TIMER_DRAGFX => {
                 let live = self.dragfx.as_mut().is_some_and(|d| d.tick(&self.gpu));
                 if !live {
@@ -1531,6 +1881,8 @@ impl Shell {
             self.refresh_dash_items();
         }
         self.start_widgets();
+        self.linux_pill = None;
+        self.ensure_linux_pill();
         if self.overlay.is_some() {
             self.overlay = None;
             self.toggle_overlay();

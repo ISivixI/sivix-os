@@ -14,6 +14,8 @@ pub const CATEGORIES: &[Category] = &[
         blurb: ["How a window feels when you drag it", "Lift, ghost, jelly, pulse", "Or no animation at all"] },
     Category { id: "files", title: "Sivix Files", icon: "sx-folder", color: 0x3584e4,
         blurb: ["Classic, Windows or Glass look", "File extensions", "Hidden files"] },
+    Category { id: "linux", title: "Linux", icon: "sx-term", color: 0xf5792a,
+        blurb: ["Linux on its own partition", "Switch over with one click", "Check what this PC can do"] },
     Category { id: "dock", title: "Dock (Mirage)", icon: "sx-grid", color: 0xe66100,
         blurb: ["Size, pinned apps and icons", "Opens Mirage's own settings", "Packaged with Sivix OS"] },
 ];
@@ -39,6 +41,17 @@ pub const ENTRIES: &[Entry] = &[
     run("sivix", "Speed and cleanup", "Undo changes", "Put back the settings, services and tasks that the speed and cleanup step changed. Removed apps can be reinstalled from the Store.", "debloat-undo", "debloat revert restore telemetry services apps speed optimize"),
     run("sivix", "Undo", "Restore Windows taskbar", "Stop Sivix OS and put the Windows taskbar back.", "restore", "uninstall disable revert"),
     l("sivix", "More", "Windows Settings", "For everything that isn't part of Sivix OS: display, network, accounts and the rest.", "ms-settings:", "windows settings control panel wifi bluetooth display"),
+    // ---- Linux ----
+    run("linux", "This PC", "Check what this PC can do", "Reads the firmware, the disk and whether hibernating works, and writes it all down. Changes nothing.", "dualboot:check", "linux dual boot uefi bios gpt bitlocker hibernate secure boot partition check"),
+    run("linux", "Switching", "Switch to Linux", "Hibernate Windows, with everything still open, and start Linux. Windows comes back exactly as you left it.", "dualboot:switch", "linux switch reboot boot hibernate swap os"),
+    run("linux", "Install", "Install Fedora (GNOME) alongside Windows", "Shrinks Windows, gives Fedora Workstation with GNOME its own partition and runs its installer. Asks before anything is changed.", "dualboot:install:fedora", "linux install fedora gnome partition dual boot distro"),
+    run("linux", "Install", "Install Bazzite (GNOME) alongside Windows", "Shrinks Windows, gives Bazzite with GNOME its own partition and runs its installer. Asks before anything is changed.", "dualboot:install:bazzite", "linux install bazzite gnome gaming nvidia partition dual boot distro"),
+    run("linux", "Which Linux", "Linux on its own partition", "The Linux menu in the top bar switches the whole PC over to Linux. Needs Linux installed on a partition.", "dualboot:mode:native", "linux native partition dual boot switch mode"),
+    run("linux", "Which Linux", "Linux inside Windows", "The Linux menu opens the Linux that runs in a window next to Windows. No restart, no partition.", "dualboot:mode:wsl", "linux wsl wsl2 window virtual mode"),
+    run("linux", "Advanced", "Practice mode", "While this is on, Sivix checks every disk and firmware change against your PC but carries none of them out. On by default.", "dualboot:dry-run:on", "linux dry run practice safe test simulate"),
+    run("linux", "Advanced", "Turn practice mode off", "Lets Sivix really change partitions and firmware. Only do this once a practice run has gone through cleanly.", "dualboot:dry-run:off", "linux dry run practice real apply disk"),
+    run("linux", "Advanced", "Undo the last change", "Puts back the boot order, hibernation and anything else the last run changed.", "dualboot:undo", "linux undo revert restore boot order rollback"),
+    run("linux", "Advanced", "Open the logs", "Opens the folder with the Linux and dual boot logs in it.", "dualboot:logs", "linux logs copy diagnostics troubleshoot"),
     // ---- Widgets ----
     run("widgets", "Desktop widgets", "Turn widgets on", "Show the clock, weather, calendar and more on your desktop.", "widgets:on", "desktop widgets clock weather calendar gadgets"),
     run("widgets", "Desktop widgets", "Turn widgets off", "Hide the desktop widgets.", "widgets:off", "desktop widgets hide remove gadgets"),

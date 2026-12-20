@@ -17,7 +17,11 @@ pub enum Part {
     Activities,
     Clock,
     Status,
+    /// "Linux": opens the Linux desktop (only when it's installed).
+    Linux,
 }
+
+const ALL: [Part; 4] = [Part::Activities, Part::Clock, Part::Status, Part::Linux];
 
 struct Piece {
     rect: Rect,
@@ -29,7 +33,7 @@ pub struct TopBar {
     pub surf: Surface,
     pub monitor: MonitorInfo,
     bg: Layer,
-    pieces: [Piece; 3],
+    pieces: [Piece; 4],
     hover: Option<Part>,
     pressed: Option<Part>,
     /// The part whose popover is open on this bar (drawn highlighted).
@@ -43,6 +47,7 @@ fn idx(p: Part) -> usize {
         Part::Activities => 0,
         Part::Clock => 1,
         Part::Status => 2,
+        Part::Linux => 3,
     }
 }
 
@@ -119,7 +124,7 @@ impl TopBar {
             hl: Fade::hover(gpu, root),
             content: child(gpu, root),
         };
-        let pieces = [mk(gpu), mk(gpu), mk(gpu)];
+        let pieces = [mk(gpu), mk(gpu), mk(gpu), mk(gpu)];
         Ok(Self {
             surf,
             monitor,
@@ -151,6 +156,7 @@ impl TopBar {
             p.fill_rect(0.0, 0.0, p.width, p.height, bg)
         });
         self.draw_activities(gpu, pal);
+        self.draw_linux(gpu, pal);
         self.draw_clock(gpu, pal, clock);
         self.draw_status(gpu, pal, state);
     }
@@ -186,6 +192,31 @@ impl TopBar {
                 m::WS_DOT / 2.0,
                 fg,
             );
+        });
+    }
+
+    /// A "Linux" button right of the workspace pill, when the Linux desktop is installed.
+    fn draw_linux(&mut self, gpu: &Gpu, pal: &Palette) {
+        if !crate::linux::installed() {
+            self.pieces[3].rect = Rect::default();
+            self.pieces[3].hl.snap(0.0);
+            let _ = self.pieces[3].content.draw(gpu, 1, 1, self.scale(), |_| {});
+            return;
+        }
+        let s = self.scale();
+        let label = "Linux";
+        let icon = m::PANEL_ICON;
+        let (tw, _) = gpu.fonts.measure(label, m::PANEL_FONT_PX, Weight::Bold);
+        let w = icon + 6.0 + tw + m::PANEL_BUTTON_PAD_X * 2.0;
+        let x = self.pieces[0].rect.right() + 2.0;
+        let rect = Rect::new(x, 0.0, w, m::PANEL_HEIGHT);
+        self.place_piece(gpu, pal, Part::Linux, rect);
+        let fg = pal.panel_fg;
+        let (pw, ph) = rect.px_size(s);
+        let _ = self.pieces[3].content.draw(gpu, pw, ph, s, |p| {
+            let y = (m::PANEL_HEIGHT - icon) / 2.0;
+            p.icon("computer", m::PANEL_BUTTON_PAD_X, y, icon, fg);
+            p.text(label, m::PANEL_BUTTON_PAD_X + icon + 6.0, 0.0, tw + 2.0, rect.h, m::PANEL_FONT_PX, Weight::Bold, Align::Leading, fg);
         });
     }
 
@@ -257,14 +288,14 @@ impl TopBar {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Part> {
-        [Part::Activities, Part::Clock, Part::Status]
-            .into_iter()
+        ALL.into_iter()
+            .filter(|p| self.pieces[idx(*p)].rect.w > 0.0)
             .find(|p| self.pieces[idx(*p)].rect.contains(x, y))
     }
 
     fn refresh_highlights(&mut self) -> bool {
         let mut started = false;
-        for p in [Part::Activities, Part::Clock, Part::Status] {
+        for p in ALL {
             let t = if self.active == Some(p) {
                 1.0
             } else if self.pressed == Some(p) {

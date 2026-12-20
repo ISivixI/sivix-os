@@ -22,6 +22,13 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static MSG: AtomicU32 = AtomicU32::new(0);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static COMBO: AtomicBool = AtomicBool::new(false);
+/// While Linux is full screen the hook does nothing: the Windows key belongs to Linux.
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+pub fn suspend(on: bool) {
+    SUSPENDED.store(on, Ordering::SeqCst);
+    WIN_DOWN.store(false, Ordering::SeqCst);
+}
 
 /// An unassigned virtual key: pressing it does nothing but "uses up" the Win press.
 const VK_UNASSIGNED: u16 = 0xE8;
@@ -63,7 +70,7 @@ fn key(vk: u16, up: bool) -> INPUT {
 }
 
 unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 {
+    if code >= 0 && !SUSPENDED.load(Ordering::SeqCst) {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         // Keys we send ourselves (below) must not be looked at again.
         if k.flags.0 & LLKHF_INJECTED.0 == 0 {

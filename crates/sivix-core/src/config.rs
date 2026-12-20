@@ -174,6 +174,23 @@ pub struct Config {
     pub drag_fx: crate::drag_fx::DragFx,
     /// Mirage's "hide the dock" options have been switched off once for this install.
     pub dock_visible_applied: bool,
+    /// Linux (WSL2) is paused from the top bar's Linux menu: nothing starts it until asked.
+    pub linux_paused: bool,
+    /// Run the Linux desktop nested in WSLg (GPU-composited) instead of Remote Desktop.
+    pub linux_wslg: bool,
+    /// Use the Linux that runs inside Windows (WSL2) for the top bar's Linux menu. Off by
+    /// default: Linux on its own partition, switched to by hibernating Windows, is the
+    /// normal way. Set when the WSL2 install finishes, or chosen in Settings → Linux.
+    pub linux_wsl: bool,
+    /// The distro picked in setup (`ubuntu`, `mint`…), until the install has been offered.
+    /// Empty when there is nothing to offer.
+    pub linux_distro: String,
+    /// Native Linux writes nothing to the firmware or the disks: every step is logged as
+    /// if it had run. On until the feature is finished.
+    pub dualboot_dry_run: bool,
+    /// A Linux entry was found in the firmware the last time Sivix looked. The shell can't
+    /// read the firmware itself, so this is what the Linux menu's status dot goes by.
+    pub linux_installed: bool,
 }
 
 impl Default for Config {
@@ -190,6 +207,12 @@ impl Default for Config {
             files_look: crate::files_look::FilesLook::default(),
             drag_fx: crate::drag_fx::DragFx::default(),
             dock_visible_applied: false,
+            linux_paused: false,
+            linux_wslg: false,
+            linux_wsl: false,
+            linux_distro: String::new(),
+            dualboot_dry_run: true,
+            linux_installed: false,
             experimental: Experimental {
                 night_light_registry_toggle: false,
                 power_overlay_scheme: true,

@@ -194,6 +194,96 @@ impl App {
         }
     }
 
+    /// The Linux category's entries. Everything that can change the PC is a separate,
+    /// confirmed step, and practice mode is on until the person turns it off here.
+    fn dualboot(&mut self, what: &str) {
+        let shell = std::fs::read_to_string(sivix_core::shell_exe_file())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|p| std::path::Path::new(p).exists());
+        let Some(exe) = shell else {
+            self.notice("Sivix OS isn't running from its usual place, so I can't find it. Start SivixOS.exe once and try again.");
+            return;
+        };
+        let spawn = |args: &[&str]| {
+            let _ = std::process::Command::new(&exe).args(args).spawn();
+        };
+        match what {
+            "check" => {
+                spawn(&["--dualboot-check"]);
+                self.notice("Reading this PC now. The report opens in Notepad when it's done, and nothing is changed.");
+            }
+            "switch" => spawn(&["--dualboot-switch", "--for-real"]),
+            "undo" => spawn(&["--dualboot-undo"]),
+            "logs" => {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(sivix_core::local_dir())
+                    .spawn();
+            }
+            "dry-run:on" | "dry-run:off" => {
+                let on = what.ends_with("on");
+                if !on
+                    && !sys::confirm(
+                        "Turn practice mode off",
+                        "After this, Sivix can really shrink your Windows partition and change which system boots. Back up anything you can't lose first. Turn it off?",
+                    )
+                {
+                    return;
+                }
+                let mut cfg = sivix_core::config::Config::load();
+                cfg.dualboot_dry_run = on;
+                cfg.save();
+                self.notice(if on {
+                    "Practice mode is on. Sivix will check every change against your PC and carry none of them out."
+                } else {
+                    "Practice mode is off. The next install or switch really will change your PC."
+                });
+            }
+            c if c.starts_with("mode:") => {
+                let native = c.ends_with("native");
+                spawn(&["--dualboot-mode", if native { "native" } else { "wsl" }]);
+                self.notice(if native {
+                    "The Linux menu now switches the whole PC over. Sivix OS restarts its top bar to pick it up."
+                } else {
+                    "The Linux menu now opens the Linux that runs inside Windows."
+                });
+            }
+            c if c.starts_with("install:") => {
+                let id = &c["install:".len()..];
+                let Some(distro) = sivix_dualboot::catalog::find(id) else {
+                    return;
+                };
+                let practice = sivix_core::config::Config::load().dualboot_dry_run;
+                let question = format!(
+                    "Sivix will download {} (about {} GB), shrink Windows by {} GB and give {} its own partition, then restart into its installer.\n\n{}\n\nGo ahead?",
+                    distro.name,
+                    distro.download_mib / 1024,
+                    distro.recommended_gib,
+                    distro.name,
+                    if practice {
+                        "Practice mode is on, so every step is checked against your disk and none of them is carried out."
+                    } else {
+                        "PRACTICE MODE IS OFF. This really will change your partitions. Back up anything you can't lose first."
+                    }
+                );
+                if !sys::confirm(&format!("Install {}", distro.name), &question) {
+                    return;
+                }
+                spawn(&[
+                    "--dualboot-install",
+                    id,
+                    &distro.recommended_gib.to_string(),
+                    "--for-real",
+                ]);
+                self.notice(format!(
+                    "Started. {} is being downloaded first, which takes a while; the window shows how it's going.",
+                    distro.name
+                ));
+            }
+            _ => {}
+        }
+    }
+
     fn run(&mut self, cmd: &str) {
         let shell = std::fs::read_to_string(sivix_core::shell_exe_file()).ok().map(|s| s.trim().to_string());
         match cmd {
@@ -218,6 +308,7 @@ impl App {
                 }
                 None => self.notice("Sivix OS isn't running from its usual place, so I can't find it. Start SivixOS.exe once and try again."),
             },
+            c if c.starts_with("dualboot:") => self.dualboot(&c["dualboot:".len()..]),
             c if c.starts_with("widgets") => match shell.filter(|p| std::path::Path::new(p).exists()) {
                 Some(exe) => {
                     let mut cmd = std::process::Command::new(exe);

@@ -16,6 +16,7 @@ sivix-platform.workspace = true
 sivix-compositor.workspace = true
 sivix-wallpapers.workspace = true
 sivix-debloat.workspace = true
+sivix-dualboot.workspace = true
 serde_json.workspace = true
 windows-core.workspace = true
 
@@ -38,6 +39,7 @@ features = [
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_System_SystemServices",
+  "Win32_System_SystemInformation",
   "Win32_Security",
   "Win32_Storage_Xps",
   "Win32_UI_HiDpi",

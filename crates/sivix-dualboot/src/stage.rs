@@ -1,0 +1,135 @@
+//! Writing the installer onto its own small partition.
+//!
+//! The image is mounted with Windows' own `Mount-DiskImage` and copied onto a FAT32
+//! partition, with the distro's answer file beside it. The firmware is then pointed at the
+//! loader in that copy, so the installer starts on the next boot with no USB stick and no
+//! boot menu.
+//!
+//! FAT32 can't hold a file over 4 GB. Some images have one, and rather than fail half way
+//! through a copy this checks first and says so.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use std::os::windows::process::CommandExt;
+
+use sivix_core::log;
+
+use crate::answers::{self, Answers};
+use crate::catalog::Distro;
+
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// FAT32's limit, less a little, since a file exactly at the limit is also refused.
+const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
+
+fn powershell(script: &str) -> Result<String, String> {
+    log::line(&format!("dualboot stage: {script}"));
+    let out = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|e| format!("PowerShell wouldn't start: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text.trim().to_string())
+    }
+}
+
+/// Mounts an image and gives back the drive letter it appeared as.
+fn mount(iso: &Path) -> Result<String, String> {
+    let letter = powershell(&format!(
+        "$i = Mount-DiskImage -ImagePath '{}' -PassThru -ErrorAction Stop; \
+         Start-Sleep -Milliseconds 500; \
+         ($i | Get-Volume).DriveLetter",
+        iso.display()
+    ))?;
+    let letter = letter.trim().to_string();
+    if letter.len() != 1 {
+        let _ = unmount(iso);
+        return Err("the image mounted but Windows gave it no drive letter".into());
+    }
+    Ok(letter)
+}
+
+fn unmount(iso: &Path) -> Result<(), String> {
+    powershell(&format!(
+        "Dismount-DiskImage -ImagePath '{}' -ErrorAction SilentlyContinue | Out-Null",
+        iso.display()
+    ))
+    .map(drop)
+}
+
+/// The largest file in the mounted image, so a copy that can't fit is refused before it
+/// starts rather than half way through.
+fn largest_file(root: &str) -> Result<(String, u64), String> {
+    let text = powershell(&format!(
+        "$f = Get-ChildItem -LiteralPath '{root}:\\' -Recurse -File -ErrorAction SilentlyContinue | \
+         Sort-Object Length -Descending | Select-Object -First 1; \
+         if ($f) {{ \"$($f.Length)|$($f.Name)\" }} else {{ '0|' }}"
+    ))?;
+    let line = text.trim();
+    let (size, name) = line.split_once('|').unwrap_or(("0", ""));
+    Ok((name.to_string(), size.parse().unwrap_or(0)))
+}
+
+/// What a staging run has to be told. The partition is named by its drive letter, because
+/// that is what the copy needs; it is given one only for as long as the install runs.
+pub struct Target {
+    /// The installer partition's drive letter, without a colon.
+    pub letter: String,
+    /// The GPT id of that partition, so a firmware entry can point at it.
+    pub guid: String,
+}
+
+/// The loader a distro's image boots from, inside the image. All of them put a signed
+/// loader here; a distro that doesn't would need its own entry in the catalog.
+pub const LOADER: &str = r"\EFI\BOOT\BOOTX64.EFI";
+
+/// Copies the image onto the installer partition and writes the answer file beside it.
+/// Returns the loader path to point the firmware at.
+pub fn stage(
+    distro: &Distro,
+    iso: &Path,
+    target: &Target,
+    answers: &Answers,
+) -> Result<String, String> {
+    let letter = mount(iso)?;
+    let result = (|| {
+        let (name, size) = largest_file(&letter)?;
+        if size > FAT32_MAX_FILE {
+            return Err(format!(
+                "{name} in this image is {:.1} GB, and the installer partition is FAT32, which can't hold a file over 4 GB. This distro needs a USB stick.",
+                size as f64 / 1e9
+            ));
+        }
+        powershell(&format!(
+            "Copy-Item -Path '{letter}:\\*' -Destination '{to}:\\' -Recurse -Force -ErrorAction Stop",
+            to = target.letter
+        ))?;
+        if let Some((file, text)) = answers::build(distro, answers) {
+            let path = PathBuf::from(format!("{}:\\{file}", target.letter));
+            std::fs::write(&path, text)
+                .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
+            log::line(&format!("dualboot stage: wrote {}", path.display()));
+        }
+        Ok(LOADER.to_string())
+    })();
+    // The image is always unmounted, whether the copy worked or not.
+    let _ = unmount(iso);
+    result
+}
