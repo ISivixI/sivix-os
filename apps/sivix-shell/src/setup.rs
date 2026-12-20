@@ -50,7 +50,7 @@ fn cap_x() -> f32 {
 fn cap_y() -> f32 {
     FH - CAP_H - 4.0
 }
-const PAGES: usize = 10;
+const PAGES: usize = 11;
 const BRAND_RED: Color = Color::hex(0xe01b24);
 const FG: Color = Color::WHITE;
 const DIM: Color = Color::rgba8(255, 255, 255, 150);
@@ -104,6 +104,11 @@ enum Hit {
     Look(FilesLook),
     /// A drag animation on the "How should windows move?" page.
     Fx(DragFx),
+    /// A card on the "How much Linux?" page.
+    Linux(Linux),
+    /// "Restart now" / "Later" when Linux needs a restart.
+    Restart,
+    Later,
     /// Something inside the drawer or the compare table.
     Ov(OvHit),
 }
@@ -131,9 +136,14 @@ enum ItemKind {
     LookNote,
     FxCard(DragFx),
     FxNote,
+    LinuxCard(Linux),
+    LinuxNote,
     Summary,
     DoneCheck,
     DoneText,
+    LinuxProgress,
+    RestartBtn,
+    LaterBtn,
 }
 
 struct Item {
@@ -182,6 +192,40 @@ struct Choices {
     files: FilesLook,
     /// What is drawn around a window while it is dragged.
     drag: DragFx,
+    /// Linux alongside Windows (WSL2).
+    linux: Linux,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Linux {
+    No,
+    Apps,
+    Desktop,
+}
+
+impl Linux {
+    const ALL: [Linux; 3] = [Linux::No, Linux::Apps, Linux::Desktop];
+    fn title(self) -> &'static str {
+        match self {
+            Linux::No => "No Linux",
+            Linux::Apps => "Linux apps",
+            Linux::Desktop => "GNOME desktop",
+        }
+    }
+    fn blurb(self) -> &'static str {
+        match self {
+            Linux::No => "Keep Windows exactly as it is. You can add Linux later.",
+            Linux::Apps => "Ubuntu with a terminal. Linux apps open as normal windows next to your Windows apps.",
+            Linux::Desktop => "A full Linux desktop in one window, opened from a Linux Desktop icon in the app grid.",
+        }
+    }
+    fn size(self) -> &'static str {
+        match self {
+            Linux::No => "Nothing to download",
+            Linux::Apps => "About 1 GB",
+            Linux::Desktop => "About 5 GB",
+        }
+    }
 }
 
 /// Work done on background threads, handed back through these slots.
@@ -197,6 +241,10 @@ struct Shared {
     applied: AtomicBool,
     /// Set when the speed-and-cleanup step has finished (or wasn't asked for).
     speed_done: AtomicBool,
+    /// Linux install (WSL2): finished or not asked for, and (percent, message).
+    linux_done: AtomicBool,
+    linux: Mutex<(u32, String)>,
+    linux_restart: AtomicBool,
     speed: Mutex<Option<sivix_debloat::Report>>,
 }
 
@@ -248,6 +296,9 @@ pub struct Setup {
     entering: Animated,
     finishing: bool,
     finish_t: f32,
+    /// Last time the Linux progress was redrawn, and whether the restart buttons are up.
+    linux_drawn: f64,
+    restart_shown: bool,
     outcome: Option<Outcome>,
     base: Config,
 }
@@ -557,6 +608,7 @@ impl Setup {
                 widgets: base.widgets.enabled.then_some(base.widgets.style),
                 files: base.files_look,
                 drag: base.drag_fx,
+                linux: Linux::No,
             },
             widgets_picking: false,
             overlay: None,
@@ -567,6 +619,8 @@ impl Setup {
             entering: Animated::new(0.0, Curve::Spring(Spring::smooth(420.0))),
             finishing: false,
             finish_t: 0.0,
+            linux_drawn: 0.0,
+            restart_shown: false,
             outcome: None,
             base: base.clone(),
         };
@@ -785,14 +839,14 @@ impl Setup {
         match self.page {
             0 => "Get Started",
             6 if !self.widgets_picking => "Add widgets",
-            7 | 8 => "Continue",
-            9 => "Start Sivix OS",
+            7..=9 => "Continue",
+            10 => "Start Sivix OS",
             _ => "Next",
         }
     }
 
     fn skip_label(&self) -> &'static str {
-        if (6..=8).contains(&self.page) {
+        if (6..=9).contains(&self.page) {
             "Not now"
         } else {
             "Skip"
@@ -1282,6 +1336,36 @@ impl Setup {
             9 => {
                 items.push(self.item(
                     r,
+                    Rect::new(0.0, 36.0, FW, 90.0),
+                    ItemKind::Title(
+                        "How much Linux do you want?",
+                        "Linux can run inside Windows with WSL2, so both are open at once. No reboot.",
+                    ),
+                    0.0,
+                    None,
+                ));
+                let (cw, gap) = (272.0, 22.0);
+                let x0 = (FW - 3.0 * cw - 2.0 * gap) / 2.0;
+                for (i, l) in Linux::ALL.into_iter().enumerate() {
+                    items.push(self.item(
+                        r,
+                        Rect::new(x0 + i as f32 * (cw + gap), 122.0, cw, 322.0),
+                        ItemKind::LinuxCard(l),
+                        0.06 + i as f32 * 0.06,
+                        Some(Hit::Linux(l)),
+                    ));
+                }
+                items.push(self.item(
+                    r,
+                    Rect::new(x0, 458.0, FW - 2.0 * x0, 74.0),
+                    ItemKind::LinuxNote,
+                    0.26,
+                    None,
+                ));
+            }
+            10 => {
+                items.push(self.item(
+                    r,
                     Rect::new(0.0, 56.0, FW, 90.0),
                     ItemKind::Title(
                         "Ready when you are",
@@ -1313,6 +1397,19 @@ impl Setup {
                     0.15,
                     None,
                 ));
+                if self.choice.linux != Linux::No {
+                    items.push(self.item(
+                        r,
+                        Rect::new(FW / 2.0 - 280.0, 440.0, 560.0, 64.0),
+                        ItemKind::LinuxProgress,
+                        0.2,
+                        None,
+                    ));
+                }
+                if self.restart_shown {
+                    items.push(self.item(r, Rect::new(FW / 2.0 - 190.0, 524.0, 200.0, 46.0), ItemKind::RestartBtn, 0.1, Some(Hit::Restart)));
+                    items.push(self.item(r, Rect::new(FW / 2.0 + 30.0, 524.0, 160.0, 46.0), ItemKind::LaterBtn, 0.14, Some(Hit::Later)));
+                }
             }
         }
         let mut page = Page {
@@ -1529,6 +1626,67 @@ impl Setup {
                 p.text(fx.label(), 44.0, 164.0, r.w - 54.0, 30.0, 16.0, Weight::Bold, Align::Leading, FG);
                 p.text_wrapped(fx.blurb(), 18.0, 204.0, r.w - 36.0, 100.0, 13.0, Weight::Regular, Align::Leading, DIM);
             }
+            ItemKind::LinuxCard(l) => {
+                let sel = choice.linux == l;
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc.with_alpha(0.14) } else { CARD });
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
+                // Picture: what you get.
+                let (px, py, pw, ph) = (14.0, 14.0, r.w - 28.0, 140.0);
+                let win_blue = Color::hex(0x1b5fc0);
+                let lin_bg = Color::hex(0x4a1d4f);
+                p.fill_rrect(px, py, pw, ph, 12.0, match l { Linux::No => win_blue, Linux::Apps => Color::hex(0x2a2a52), Linux::Desktop => lin_bg });
+                let light = Color::hex(0xf3f4f6);
+                let bar = Color::hex(0xd8dbe2);
+                let term = Color::hex(0x1d1a24);
+                let green = Color::hex(0x7ee787);
+                match l {
+                    Linux::No => {
+                        let (wx, wy) = (px + pw / 2.0 - 90.0, py + 26.0);
+                        p.fill_rrect(wx, wy, 180.0, 96.0, 8.0, light);
+                        p.fill_rrect(wx, wy, 180.0, 16.0, 8.0, bar);
+                        for (k, f) in [0.8_f32, 0.55, 0.7].iter().enumerate() {
+                            p.fill_rrect(wx + 12.0, wy + 28.0 + k as f32 * 14.0, 156.0 * f, 7.0, 3.5, Color::hex(0xb8bcc7));
+                        }
+                    }
+                    Linux::Apps => {
+                        let (wx, wy) = (px + 18.0, py + 20.0);
+                        p.fill_rrect(wx, wy, 140.0, 86.0, 8.0, light);
+                        p.fill_rrect(wx, wy, 140.0, 14.0, 8.0, bar);
+                        let (tx, ty) = (px + pw - 168.0, py + 46.0);
+                        p.fill_rrect(tx, ty, 150.0, 82.0, 8.0, term);
+                        p.fill_rrect(tx, ty, 150.0, 14.0, 8.0, Color::hex(0x2c2833));
+                        p.text("$ python3", tx + 10.0, ty + 22.0, 130.0, 16.0, 11.0, Weight::Medium, Align::Leading, green);
+                        p.text("$ gimp &", tx + 10.0, ty + 40.0, 130.0, 16.0, 11.0, Weight::Medium, Align::Leading, green);
+                    }
+                    Linux::Desktop => {
+                        let (dx, dy, dw, dh) = (px + 20.0, py + 12.0, pw - 40.0, ph - 24.0);
+                        p.fill_rrect(dx, dy, dw, dh, 8.0, Color::hex(0x6a1f45));
+                        p.fill_rrect(dx, dy, dw, 10.0, 4.0, Color::BLACK);
+                        p.fill_rrect(dx + 14.0, dy + 22.0, 90.0, 58.0, 5.0, Color::hex(0x242428));
+                        p.fill_rrect(dx + 78.0, dy + 38.0, 100.0, 58.0, 5.0, light);
+                        p.fill_rrect(dx + dw / 2.0 - 50.0, dy + dh - 14.0, 100.0, 10.0, 5.0, Color::WHITE.with_alpha(0.25));
+                    }
+                }
+                // Radio, title, text, size.
+                p.stroke_rrect(18.0, 172.0, 18.0, 18.0, 9.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
+                if sel {
+                    p.fill_circle(27.0, 181.0, 4.5, acc);
+                    p.fill_circle(r.w - 30.0, 181.0, 12.0, acc);
+                    p.icon("object-select", r.w - 38.0, 173.0, 16.0, Color::WHITE);
+                }
+                p.text(l.title(), 46.0, 166.0, r.w - 90.0, 30.0, 18.0, Weight::Bold, Align::Leading, FG);
+                p.text_wrapped(l.blurb(), 18.0, 204.0, r.w - 36.0, 72.0, 13.5, Weight::Regular, Align::Leading, DIM);
+                p.fill_rrect(18.0, r.h - 40.0, 150.0, 26.0, 13.0, Color::WHITE.with_alpha(0.10));
+                p.text(l.size(), 18.0, r.h - 40.0, 150.0, 26.0, 12.5, Weight::Medium, Align::Center, Color::WHITE.with_alpha(0.85));
+            }
+            ItemKind::LinuxNote => {
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 16.0, CARD);
+                p.fill_circle(34.0, r.h / 2.0, 16.0, acc);
+                p.text("?", 18.0, r.h / 2.0 - 16.0, 32.0, 32.0, 16.0, Weight::Bold, Align::Center, Color::WHITE);
+                p.text_wrapped(
+                    "How it works: WSL2 is a built-in Windows feature that runs Linux in a small virtual machine. It starts in about a second, can use your GPU, and your Windows files stay where they are. Windows asks you to approve the install once.",
+                    66.0, 12.0, r.w - 84.0, r.h - 20.0, 13.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.8));
+            }
             ItemKind::FxNote => {
                 p.text("You can change this any time in Settings, under Windows.", 0.0, 0.0, r.w, r.h, 14.5, Weight::Regular, Align::Center, DIM);
             }
@@ -1539,7 +1697,7 @@ impl Setup {
                 p.fill_rrect(0.0, 0.0, r.w, r.h, 20.0, CARD);
                 p.stroke_rrect(0.0, 0.0, r.w, r.h, 20.0, CARD_BORDER, 1.0);
                 let taskbar = if matches!(mirage, MirageFound::Ok(_)) {
-                    "Mirage dock".to_string()
+                    "Mirage dock replaces the Windows taskbar; Sivix OS adds a top bar. Your files aren't touched.".to_string()
                 } else {
                     "Mirage dock (not found yet — the Windows taskbar stays until it is)".to_string()
                 };
@@ -1569,7 +1727,10 @@ impl Setup {
                     ("view-dual", "Taskbar", taskbar),
                     ("power-profile-performance", "Speed and cleanup", speed_row),
                     ("view-grid", "Widgets", widgets_row),
-                    ("computer", "What else changes", "Mirage replaces the Windows taskbar and Sivix OS adds a top bar. Your files aren't touched.".into()),
+                    ("computer", "Linux", match choice.linux {
+                        Linux::No => "No Linux. You can add it later.".to_string(),
+                        l => format!("{} with WSL2 ({}). Windows asks you to approve it, then a window shows the install.", l.title(), l.size().to_lowercase()),
+                    }),
                     ("edit-undo", "Undo any time", "Settings → Sivix desktop → Undo changes puts the speed settings back. SivixOS.exe --restore brings back the Windows taskbar and your wallpaper.".into()),
                 ];
                 for (i, (icon, t, d)) in rows.iter().enumerate() {
@@ -1610,14 +1771,48 @@ impl Setup {
                 }
                 p.text("Keep my current wallpaper", 0.0, 0.0, r.w, r.h, 14.0, Weight::Semibold, Align::Center, FG);
             }
+            ItemKind::RestartBtn => {
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 14.0, acc);
+                p.text("Restart now", 0.0, 0.0, r.w, r.h, 15.5, Weight::Bold, Align::Center, Color::WHITE);
+            }
+            ItemKind::LaterBtn => {
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 14.0, Color::WHITE.with_alpha(0.10));
+                p.text("Later", 0.0, 0.0, r.w, r.h, 15.5, Weight::Medium, Align::Center, FG);
+            }
+            ItemKind::LinuxProgress => {
+                let (pct, msg) = self.shared.linux.lock().unwrap().clone();
+                let done = self.shared.linux_done.load(Ordering::Acquire);
+                let bw = r.w;
+                p.fill_rrect(0.0, 0.0, bw, 10.0, 5.0, Color::WHITE.with_alpha(0.10));
+                let fw = (bw * pct.min(100) as f32 / 100.0).max(10.0);
+                p.fill_rrect(0.0, 0.0, fw, 10.0, 5.0, acc);
+                if !done {
+                    // A soft glint sweeping along the filled part, so it never looks stuck.
+                    let t = (now_seconds() * 0.6).fract() as f32;
+                    let gx = -60.0 + t * (fw + 60.0);
+                    p.push_clip(0.0, 0.0, fw, 10.0);
+                    p.fill_rrect(gx, 0.0, 60.0, 10.0, 5.0, Color::WHITE.with_alpha(0.35));
+                    p.pop_clip();
+                }
+                let line = if msg.is_empty() { "Waiting for the administrator prompt".to_string() } else { msg };
+                p.text(&line, 0.0, 22.0, bw - 60.0, 24.0, 14.5, Weight::Medium, Align::Leading, FG);
+                p.text(&format!("{pct}%"), bw - 60.0, 22.0, 60.0, 24.0, 14.5, Weight::Bold, Align::Trailing, DIM);
+            }
             ItemKind::DoneCheck => {
                 p.fill_circle(r.w / 2.0, r.h / 2.0, r.w / 2.0 - 6.0, acc);
                 p.icon("object-select", r.w / 2.0 - 28.0, r.h / 2.0 - 28.0, 56.0, Color::WHITE);
             }
             ItemKind::DoneText => {
-                p.text("You're all set", 0.0, 0.0, r.w, 56.0, 40.0, Weight::Bold, Align::Center, FG);
+                let linux_busy = !self.shared.linux_done.load(Ordering::Acquire);
+                let restart = self.shared.linux_restart.load(Ordering::Acquire);
+                let title = if restart { "Restart to finish Linux" } else if linux_busy { "Setting up Linux" } else { "You're all set" };
+                p.text(title, 0.0, 0.0, r.w, 56.0, 40.0, Weight::Bold, Align::Center, FG);
                 let busy = choice.speed.is_some() && !self.shared.speed_done.load(Ordering::Acquire);
-                let line = if busy {
+                let line = if restart {
+                    "Sivix OS will open the Linux setup again by itself after the restart."
+                } else if linux_busy {
+                    "Allow the administrator prompt. You can leave this running; it takes a while."
+                } else if busy {
                     "Tidying up Windows… allow the administrator prompt, then give it a minute."
                 } else {
                     "Sivix OS is starting…"
@@ -1632,7 +1827,8 @@ impl Setup {
                 ItemKind::SpeedInfo(_) | ItemKind::SpeedCompare => r.h / 2.0,
                 ItemKind::SpeedCard(_) | ItemKind::WidgetCard(_) | ItemKind::LookCard(_) => 18.0,
                 ItemKind::FxCard(DragFx::Off) => r.h / 2.0,
-                ItemKind::FxCard(_) => 18.0,
+                ItemKind::FxCard(_) | ItemKind::LinuxCard(_) => 18.0,
+                ItemKind::RestartBtn | ItemKind::LaterBtn => 14.0,
                 ItemKind::WallpaperTile(None) => r.h / 2.0,
                 ItemKind::WallpaperTile(Some(_)) => 14.0,
                 _ => 16.0,
@@ -1673,6 +1869,7 @@ impl Setup {
             (0.5, 0.45),
             (0.5, 0.4),
             (0.5, 0.35),
+            (0.5, 0.3),
             (0.5, 0.4),
         ];
         let (gx, gy) = glow[idx.min(glow.len() - 1)];
@@ -1719,7 +1916,9 @@ impl Setup {
                     | ItemKind::WidgetCard(_)
                     | ItemKind::LookCard(_)
                     | ItemKind::FxCard(_)
+                    | ItemKind::LinuxCard(_)
                     | ItemKind::DoneText
+                    | ItemKind::LinuxProgress
             ) {
                 self.draw_item(it);
                 if it.kind == ItemKind::Preview {
@@ -1785,6 +1984,7 @@ impl Setup {
             }
             7 => self.choice.files = self.base.files_look,
             8 => self.choice.drag = self.base.drag_fx,
+            9 => self.choice.linux = Linux::No,
             _ => {}
         }
         self.go_next();
@@ -1844,6 +2044,11 @@ impl Setup {
             None => self.shared.speed_done.store(true, Ordering::Release),
         }
         cfg.save();
+        if self.choice.linux != Linux::No {
+            self.install_linux(self.choice.linux == Linux::Desktop);
+        } else {
+            self.shared.linux_done.store(true, Ordering::Release);
+        }
         log::line("setup: finished");
         self.outcome = Some(Outcome::Finished(Box::new(cfg)));
         self.show_page(PAGES, 1.0);
@@ -1889,6 +2094,25 @@ impl Setup {
             Hit::Look(l) => {
                 if self.choice.files != l {
                     self.choice.files = l;
+                    self.redraw_selection();
+                }
+            }
+            Hit::Restart => {
+                log::line("setup: restarting to finish Linux");
+                crate::firstrun::start_at_sign_in();
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("shutdown.exe")
+                    .args(["/r", "/t", "0"])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            }
+            Hit::Later => {
+                self.shared.linux_done.store(true, Ordering::Release);
+                self.kick();
+            }
+            Hit::Linux(l) => {
+                if self.choice.linux != l {
+                    self.choice.linux = l;
                     self.redraw_selection();
                 }
             }
@@ -2118,6 +2342,10 @@ impl Setup {
             WM_SETUP_WALL => self.on_wall_ready(),
             WM_SETUP_APPLIED => {
                 // The wallpaper or the speed step finished: refresh what the Done page says.
+                if self.shared.linux_restart.load(Ordering::Acquire) && !self.restart_shown {
+                    self.restart_shown = true;
+                    self.show_page(PAGES, 0.0);
+                }
                 self.redraw_selection();
                 self.kick();
             }
@@ -2313,7 +2541,12 @@ impl Setup {
             self.finish_t += dt;
             moving = true;
             let all_done = self.shared.applied.load(Ordering::Acquire)
-                && self.shared.speed_done.load(Ordering::Acquire);
+                && self.shared.speed_done.load(Ordering::Acquire)
+                && self.shared.linux_done.load(Ordering::Acquire);
+            if !self.shared.linux_done.load(Ordering::Acquire) && now - self.linux_drawn > 0.05 {
+                self.linux_drawn = now;
+                self.redraw_selection();
+            }
             if self.finish_t > 1.15 && !all_done {
                 self.finish_t = 1.15; // hold on "You're all set" until the wallpaper and cleanup are done
             }
@@ -2584,4 +2817,125 @@ pub fn run(base: &Config, mirage_hash: Option<&'static str>) -> Outcome {
         sivix_platform::mirage::close_and_restore(&sivix_core::mirage_exe_path());
     }
     outcome
+}
+
+/// After a restart: opens setup straight on the Linux screen and finishes the install
+/// that was waiting for it. Returns when it's done (or put off again).
+pub fn resume_linux(base: &Config) {
+    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("SivixOS");
+    let Ok(mode) = std::fs::read_to_string(dir.join("linux-pending.txt")) else {
+        return;
+    };
+    let _ = std::fs::remove_file(dir.join("linux-pending.txt"));
+    let desktop = mode.trim() != "apps";
+    log::line("setup: finishing the Linux install after a restart");
+    win::register_class();
+    let Ok(mut s) = Setup::new(base, None) else {
+        return;
+    };
+    s.choice.linux = if desktop { Linux::Desktop } else { Linux::Apps };
+    s.finishing = true;
+    s.outcome = Some(Outcome::Finished(Box::new(base.clone())));
+    s.shared.applied.store(true, Ordering::Release);
+    s.shared.speed_done.store(true, Ordering::Release);
+    s.show_page(PAGES, 1.0);
+    s.install_linux(desktop);
+    SETUP.with(|c| *c.borrow_mut() = Some(s));
+    let mut msg = MSG::default();
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if r.0 == 0 || r.0 == -1 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    SETUP.with(|c| c.borrow_mut().take());
+}
+
+impl Setup {
+    /// Runs the WSL2 + Ubuntu (+ GNOME) install hidden, as administrator (Windows shows
+    /// its approval prompt), and feeds its progress to the Done page.
+    fn install_linux(&mut self, desktop: bool) {
+        let shared = self.shared.clone();
+        let hwnd = self.surf.hwnd.0 as isize;
+        let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("SivixOS");
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("linux-setup.ps1");
+        let status = dir.join("linux-status.txt");
+        let _ = std::fs::remove_file(&status);
+        let pending = dir.join("linux-pending.txt");
+        let _ = std::fs::remove_file(&pending);
+        let fail = |shared: &Shared, msg: &str| {
+            *shared.linux.lock().unwrap() = (0, msg.to_string());
+            shared.linux_done.store(true, Ordering::Release);
+        };
+        if std::fs::write(&script, include_str!("linux-setup.ps1")).is_err() {
+            log::line("setup: couldn't write the Linux install script");
+            fail(&shared, "");
+            return;
+        }
+        let mode = if desktop { "full" } else { "apps" };
+        use std::os::windows::process::CommandExt;
+        let started = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+            .arg(&script)
+            .args(["-Mode", mode, "-Status"])
+            .arg(&status)
+            .creation_flags(0x0800_0000)
+            .spawn();
+        if let Err(e) = started {
+            log::line(&format!("setup: couldn't start the Linux install: {e}"));
+            fail(&shared, "");
+            return;
+        }
+        log::line(&format!("setup: started the Linux install ({mode})"));
+        let _ = std::thread::Builder::new().name("sivix-linux".into()).spawn(move || {
+            let poke = || unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETUP_APPLIED, WPARAM(0), LPARAM(0));
+            };
+            let start = std::time::Instant::now();
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let text = std::fs::read_to_string(&status).unwrap_or_default();
+                let text = text.trim();
+                if text.is_empty() {
+                    if start.elapsed().as_secs() > 300 {
+                        log::line("setup: Linux install never started (prompt not answered?)");
+                        *shared.linux.lock().unwrap() = (0, "Linux didn't start. You can add it later by running setup again.".into());
+                        break;
+                    }
+                    continue;
+                }
+                if text == last {
+                    continue;
+                }
+                last = text.to_string();
+                let mut parts = text.splitn(3, '|');
+                let state = parts.next().unwrap_or("");
+                let pct = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+                let msg = parts.next().unwrap_or("").to_string();
+                *shared.linux.lock().unwrap() = (pct, msg.clone());
+                poke();
+                if state == "restart" {
+                    log::line("setup: Linux needs a restart; it will continue after sign-in");
+                    let _ = std::fs::write(&pending, mode);
+                    shared.linux_restart.store(true, Ordering::Release);
+                    poke();
+                    return;
+                }
+                if state != "run" {
+                    log::line(&format!("setup: Linux install {state}: {msg}"));
+                    // Leave the result on screen for a moment.
+                    std::thread::sleep(std::time::Duration::from_secs(if state == "done" { 2 } else { 7 }));
+                    break;
+                }
+            }
+            shared.linux_done.store(true, Ordering::Release);
+            poke();
+        });
+    }
 }

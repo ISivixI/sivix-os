@@ -65,3 +65,24 @@ pub fn run_mirage_setup(sha: Option<&str>, accent: String, theme: &str) {
     }
     log::line("first run: mirage setup finished; continuing with Sivix OS setup");
 }
+
+fn reg(args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("reg.exe")
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .status();
+}
+
+/// Start with Windows at sign-in, with no startup delay, so Sivix OS and the dock come up
+/// before other startup apps. Cheap and idempotent: safe to run on every start.
+pub fn start_at_sign_in() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let cmd = format!("\"{}\"", exe.display());
+    reg(&["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "SivixOS", "/t", "REG_SZ", "/d", &cmd, "/f"]);
+    reg(&["add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize", "/v", "StartupDelayInMSec", "/t", "REG_DWORD", "/d", "0", "/f"]);
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+}

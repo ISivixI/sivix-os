@@ -419,6 +419,10 @@ fn run_shell() -> i32 {
         }
     }
 
+    firstrun::start_at_sign_in();
+    // Linux was waiting on a restart: finish it on its own setup screen first.
+    setup::resume_linux(&cfg);
+
     // Mirage is the taskbar: it hides the Windows taskbar and owns it. Sivix OS only adds
     // the top bar, so it never hides or restores the taskbar itself. If Mirage can't start
     // (file missing or not the pinned build) the Windows taskbar simply stays as it is.
