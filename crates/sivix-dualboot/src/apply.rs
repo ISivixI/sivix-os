@@ -19,10 +19,6 @@ use crate::probe;
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
-/// How long after asking to hibernate the PC is switched back on. Long enough for the
-/// hibernation file to be written; an alarm that passes early is simply lost.
-const WAKE_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// `NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS` — what a boot variable is stored as.
 const VAR_ATTRS: u32 = 0x0000_0007;
 
@@ -291,7 +287,7 @@ impl Runner {
                 // Linux can't see a Wi-Fi card Windows is still holding.
                 let parked = crate::wifi::park();
                 // Hibernating switches the PC off; this switches it on again, into Linux.
-                let alarm = crate::wake::after(WAKE_AFTER);
+                let alarm = crate::wake::after(crate::wake::delay());
                 // Hibernate, don't force applications to close, leave wake events alone.
                 // The call returns once Windows has resumed.
                 let ok = unsafe { SetSuspendState(1, 0, 0) } != 0;

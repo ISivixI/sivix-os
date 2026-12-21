@@ -57,6 +57,17 @@ fn allow_wake_timers() -> Option<(GUID, u32)> {
     }
 }
 
+/// How long after asking to hibernate the PC is switched back on. An alarm that passes
+/// before the PC is off is simply lost, and how long that takes depends on the PC, so
+/// `wake-seconds.txt` in the local data folder can tune it without a new build.
+pub fn delay() -> Duration {
+    let chosen = std::fs::read_to_string(sivix_core::local_dir().join("wake-seconds.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|s| (10..=600).contains(s));
+    Duration::from_secs(chosen.unwrap_or(60))
+}
+
 /// Arms a timer that switches the PC back on `delay` from now. The delay has to outlast
 /// writing the hibernation file, or the alarm passes before the PC is off.
 pub fn after(delay: Duration) -> Alarm {

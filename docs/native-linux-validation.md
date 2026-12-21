@@ -149,6 +149,7 @@ hardware: switch to Linux, confirm Wi-Fi, switch back, and confirm Windows recon
 
 ## Powering back on after hibernating
 
-Hibernation switches the PC off. The switch arms a 20 second wake timer so that the
-firmware clock starts it again. To check on hardware: the PC must start Fedora with no key
+Hibernation switches the PC off. The switch arms a wake timer (60 seconds, or the number in
+`wake-seconds.txt` in the local data folder) so that the firmware clock starts it again.
+On the first PC tried, a 20 second alarm did not bring it back. To check on hardware: the PC must start Fedora with no key
 press. If it stays off, the delay is too short for that PC or its firmware ignores the alarm.
