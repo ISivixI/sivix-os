@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-compositor"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "sivix-theme",
  "windows",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-debloat"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-dualboot"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-files"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -162,15 +162,15 @@ dependencies = [
 
 [[package]]
 name = "sivix-files-core"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "sivix-linux-agent"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "sivix-platform"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "sivix-core",
  "windows",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "sivix-settings"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "sivix-compositor",
  "sivix-core",
@@ -194,11 +194,11 @@ dependencies = [
 
 [[package]]
 name = "sivix-settings-core"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "sivix-shell"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "sivix-compositor",
@@ -215,14 +215,14 @@ dependencies = [
 
 [[package]]
 name = "sivix-theme"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sivix-wallpapers"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "syn"
