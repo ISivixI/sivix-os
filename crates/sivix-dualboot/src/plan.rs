@@ -220,7 +220,7 @@ pub fn switch_to_linux(entry: u16, state: &State, hibernate: bool) -> Plan {
     steps.push(if hibernate {
         step(
             Op::HibernateWindows,
-            "Windows sleeps on disk, so it comes back exactly as you left it.",
+            "Windows sleeps on disk, so it comes back exactly as you left it. Wi-Fi is off until then, so Linux can use the card.",
         )
     } else {
         step(

@@ -139,3 +139,11 @@ Run only the resulting test harnesses (not the actual boot helper) on the host.
 
 ### First-boot guard
 An ISO download and existing firmware descriptions are not installation evidence. Fedora writes a receipt only on its first boot, after checking the exact root and EFI partition GUIDs; Windows then validates the receipt, staging and root partitions, and exact active Fedora shim. The real switch is lab-only, independently of the practice setting; BootNext is read back before power changes. This guard does not establish that a particular firmware resumes cross-OS hibernation successfully. The disposable VM must validate the full sequence before a physical-PC build is enabled.
+
+## Wi-Fi across a hibernate switch
+
+Seen on an Intel AX210 (Killer AX1675x): after Windows hibernated, Fedora listed no Wi-Fi
+adapter. Disabling the adapter in Device Manager before switching fixed it. The switch now
+does this itself and restores it with the `Sivix Wi-Fi restore` scheduled task. To check on
+hardware: switch to Linux, confirm Wi-Fi, switch back, and confirm Windows reconnects and
+the task is gone.

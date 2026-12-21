@@ -13,6 +13,7 @@
 //! * `probe`    — Windows only: reads the machine's real state, changes nothing
 //! * `apply`    — Windows only: carries a plan out, or (dry run) only writes it down
 //! * `disk`     — Windows only: the partition changes, through the Storage Management API
+//! * `wifi`     — Windows only: releasing the Wi-Fi card for Linux while Windows hibernates
 //! * `fetch`    — Windows only: downloading an image with curl and checking it
 //! * `stage`    — Windows only: copying the image onto its own partition with the answers
 //! * `install`  — Windows only: the three phases of an install, start to restart
@@ -48,6 +49,8 @@ pub mod install;
 pub mod stage;
 #[cfg(windows)]
 pub mod probe;
+#[cfg(windows)]
+pub mod wifi;
 
 pub use boot::{Entry, LoadOption, Os};
 pub use catalog::{Distro, Source, Unattended, DISTROS};

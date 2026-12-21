@@ -284,10 +284,17 @@ impl Runner {
                 if !probe::enable_privilege(SE_SHUTDOWN_NAME) {
                     return Err("this PC wouldn't grant the shutdown privilege".into());
                 }
+                // Linux can't see a Wi-Fi card Windows is still holding.
+                let parked = crate::wifi::park();
                 // Hibernate, don't force applications to close, leave wake events alone.
+                // The call returns once Windows has resumed.
                 let ok = unsafe { SetSuspendState(1, 0, 0) } != 0;
-                ok.then_some(())
-                    .ok_or_else(|| "Windows wouldn't hibernate".to_string())
+                if !ok {
+                    crate::wifi::restore_now();
+                    return Err("Windows wouldn't hibernate".to_string());
+                }
+                crate::wifi::restore_after_resume(&parked);
+                Ok(())
             }
             Op::Reboot => run("shutdown.exe", &["/r", "/t", "0"]).map(drop),
             Op::ShrinkVolume { .. }
