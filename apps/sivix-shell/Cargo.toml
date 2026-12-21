@@ -9,6 +9,9 @@ license.workspace = true
 name = "SivixOS"
 path = "src/main.rs"
 
+[features]
+native-vm-lab = ["sivix-dualboot/native-vm-lab"]
+
 [dependencies]
 sivix-core.workspace = true
 sivix-theme.workspace = true

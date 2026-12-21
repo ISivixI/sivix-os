@@ -172,6 +172,20 @@ fn remember_own_path() {
 }
 
 fn main() {
+    #[cfg(feature = "native-vm-lab")]
+    {
+        // The lab binary must not even start on a physical host. The elevated
+        // install helper independently checks the virtual disks before writes.
+        if let Err(why) = sivix_dualboot::lab::verify_guest() {
+            sys::message("Fedora installer lab — Hyper-V only", &why);
+            return;
+        }
+        let mut cfg = Config::load();
+        if cfg.dualboot_dry_run {
+            cfg.dualboot_dry_run = false;
+            cfg.save();
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
     let after = |flag: &str| {

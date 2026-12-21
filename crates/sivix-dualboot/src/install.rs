@@ -49,10 +49,12 @@ const VALIDATED_NATIVE_DISTROS: &[&str] = &[];
 
 fn require_validated_install(distro: &Distro) -> Result<(), String> {
     if VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
-        Ok(())
-    } else {
-        Err(format!("{} native installation is not validated yet. Turn Practice Mode on to download and verify its ISO. No partitions or boot settings were changed.", distro.name))
+        return Ok(());
     }
+    if cfg!(feature = "native-vm-lab") && crate::lab::candidate(distro.id) {
+        return crate::lab::verify_guest();
+    }
+    Err(format!("{} native installation is not validated yet. Turn Practice Mode on to download and verify its ISO. No partitions or boot settings were changed.", distro.name))
 }
 
 /// Validate the *chosen* volume's measured bounds and plan, without touching
@@ -118,6 +120,9 @@ pub fn run_admin(
     let shared_bytes = install_safety::gigabytes(shared_gib)?;
     if !dry_run {
         require_validated_install(distro)?;
+        if !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
+            crate::lab::verify_virtual_disks(&letter)?;
+        }
     }
     crate::disk::set_target(&letter);
     let (partitions, before_ids) = selected_preflight(&letter, linux_bytes, shared_bytes)?;
@@ -155,6 +160,9 @@ pub fn run_admin(
     let fresh = selected_plan(&letter, &current, linux_bytes, shared_bytes)?;
     if partitions != fresh {
         return Err("The selected drive's shrink plan changed. No partitions were modified.".into());
+    }
+    if !dry_run && !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
+        crate::lab::verify_virtual_disks(&letter)?;
     }
     run_plan(&format!("install {distro_id}: partitions"), &partitions, dry_run)?;
 
@@ -342,10 +350,14 @@ mod practice_tests {
     }
 
     #[test]
-    fn unvalidated_catalog_distros_cannot_reach_real_install() {
-        for distro in crate::catalog::DISTROS {
-            assert!(require_validated_install(distro).is_err());
+    fn unvalidated_catalog_distros_remain_blocked_in_normal_build() {
+        assert!(VALIDATED_NATIVE_DISTROS.is_empty());
+        if !cfg!(feature = "native-vm-lab") {
+            for distro in crate::catalog::DISTROS {
+                assert!(require_validated_install(distro).is_err());
+            }
         }
+        assert!(!crate::lab::candidate("bazzite"));
     }
 
     #[test]

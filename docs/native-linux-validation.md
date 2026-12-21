@@ -25,6 +25,31 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
 - The existing Fedora and Bazzite automatic-install routes are blocked from
   real partition changes until supported, validated installers are in place.
 
+## Hyper-V Fedora installer lab (explicit test-only artifact)
+
+The standard test artifact keeps the real installer blocked. The separate
+`sivix-hyperv-fedora-install-lab` artifact is built with the `native-vm-lab`
+feature. It exits before setup on a physical PC, and defaults practice mode
+off only after recognizing a UEFI Hyper-V guest named `SIVIX-LAB` (the Windows
+computer name, not merely the host VM label). The elevated helper rechecks
+the guest and recognized virtual disk models before writing any partitions.
+
+Use a fresh Gen 2 VM, Windows installed on a dynamically expanding VHDX
+with ample capacity (for example 200 GB or more), network access, and a
+checkpoint. Attach **only disposable VHDX files** to the VM, never a drive
+passed through from the host. A guest's disk model is defense in depth, not
+proof of the host-side attachment type. For Secure Boot, test the supported
+Microsoft UEFI CA template as appropriate for Linux. Do not change firmware
+or security settings on the physical PC for this test.
+
+Run the lab executable in the guest, pick Fedora, choose the virtual drive
+and partition sizes, and review the Fedora installer's summary before
+proceeding. The Fedora network installer still requires an Internet connection.
+This is an unvalidated installer candidate, not a finished release; if the
+installer fails or makes an unexpected change, restore the guest checkpoint.
+Bazzite and hibernation switching are not validated by booting the Fedora
+installer.
+
 ## Real-install preflight
 
 - Real installation is rejected explicitly before downloads or disk operations until the selected distro passes VM acceptance. Turning practice mode off does not bypass that gate.

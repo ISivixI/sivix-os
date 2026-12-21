@@ -31,6 +31,17 @@ jobs:
             target/release/SivixOS.exe
             target/release/SivixFiles.exe
             target/release/SivixSettings.exe
+      - name: Test the guarded native installer lab feature
+        run: cargo test --locked -p sivix-dualboot --features native-vm-lab
+      - name: Compile Hyper-V-only Fedora installer lab
+        run: cargo build --release --locked -p sivix-shell --features native-vm-lab
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sivix-hyperv-fedora-install-lab
+          path: |
+            target/release/SivixOS.exe
+            target/release/SivixFiles.exe
+            target/release/SivixSettings.exe
   linux-agent:
     runs-on: ubuntu-latest
     steps:
