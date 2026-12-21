@@ -25,6 +25,11 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
 - The existing Fedora and Bazzite automatic-install routes are blocked from
   real partition changes until supported, validated installers are in place.
 
+## Real-install preflight
+
+- Real installation is rejected explicitly before downloads or disk operations until the selected distro passes VM acceptance. Turning practice mode off does not bypass that gate.
+- The elevated candidate installer measures the selected volume, not the C: partition by default, checks measured partition bounds and headroom, and runs a read-only NTFS CHKDSK (no repair flags) against the selected volume. Unavailable shrink information is reported as unknown, not zero GB.
+
 ## Required implementation before release
 
 1. Fedora: a Fedora Everything network-install candidate now generates a

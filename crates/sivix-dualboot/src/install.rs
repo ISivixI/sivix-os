@@ -43,6 +43,50 @@ pub fn preflight() -> Result<(), String> {
     Err(why.join("; "))
 }
 
+/// Real installation is held behind a per-distro VM validation gate even
+/// when the user turns practice mode off. Do not confuse this with a disk error.
+const VALIDATED_NATIVE_DISTROS: &[&str] = &[];
+
+fn require_validated_install(distro: &Distro) -> Result<(), String> {
+    if VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
+        Ok(())
+    } else {
+        Err(format!("{} native installation is not validated yet. Turn Practice Mode on to download and verify its ISO. No partitions or boot settings were changed.", distro.name))
+    }
+}
+
+/// Validate the *chosen* volume's measured bounds and plan, without touching
+/// any partition. The Windows system disk is not a substitute for F: or D:.
+fn selected_plan(letter: &str, disk: &probe::Disk, linux_bytes: u64, shared_bytes: u64) -> Result<Plan, String> {
+    let letter = install_safety::normalize_drive(letter)?;
+    if !disk.style.eq_ignore_ascii_case("GPT") || disk.bus.eq_ignore_ascii_case("USB") {
+        return Err(format!("{letter}: Linux needs an internal GPT disk"));
+    }
+    if !disk.partitions.iter().any(|p| p.letter.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&letter))) {
+        return Err(format!("{letter}: the selected partition was not found on the disk"));
+    }
+    let room = disk.checked_room().ok_or_else(|| format!("{letter}: shrink limit could not be measured; administrator access may be required"))?;
+    space::install_space(&format!("{letter}:"), room, linux_bytes, shared_bytes)
+        .map_err(|why| format!("{letter}: {why}"))
+}
+
+/// Elevated, read-only gate for the selected drive and the requested sizes.
+fn selected_preflight(letter: &str, linux_bytes: u64, shared_bytes: u64) -> Result<(Plan, Vec<PartitionIdentity>), String> {
+    if !probe::is_uefi() {
+        return Err("Windows is not running in UEFI mode".into());
+    }
+    let disk = probe::disk_of_letter(letter)
+        .ok_or_else(|| format!("{letter}: selected disk could not be read"))?;
+    let plan = selected_plan(letter, &disk, linux_bytes, shared_bytes)?;
+    let before = identities(&disk)?;
+    probe::check_volume_health(letter)?;
+    let after = probe::disk_of_letter(letter).ok_or("The selected disk could not be read after its filesystem check.")?;
+    if identities(&after)? != before {
+        return Err("The selected disk changed during the filesystem check. Nothing was resized.".into());
+    }
+    Ok((plan, before))
+}
+
 /// Phase one: the image, checked against the mirror's own published hash.
 pub fn get_image(
     distro: &Distro,
@@ -73,16 +117,10 @@ pub fn run_admin(
     let linux_bytes = install_safety::gigabytes(linux_gib)?;
     let shared_bytes = install_safety::gigabytes(shared_gib)?;
     if !dry_run {
-        // Fedora's new network installer route is a candidate awaiting a
-        // full VM run. Bazzite's unattended deployment path is not ready.
-        // Do not begin irreversible partition changes until each has a verified
-        // native installer route.
-        if distro.id == "fedora" || distro.id == "bazzite" {
-            return Err(format!("{} automatic installation is not yet validated. Practice mode is still required; no drive or firmware changes were made.", distro.name));
-        }
+        require_validated_install(distro)?;
     }
     crate::disk::set_target(&letter);
-    preflight()?;
+    let (partitions, before_ids) = selected_preflight(&letter, linux_bytes, shared_bytes)?;
 
     // The path came across the prompt, so the file is checked again on this side.
     let found = fetch::resolve(distro)?;
@@ -94,8 +132,6 @@ pub fn run_admin(
     // Do not shrink a volume and only then discover the ISO cannot be staged.
     stage::inspect(distro, iso)?;
 
-    let before = probe::disk_of_letter(&letter).ok_or("The selected disk couldn't be read.")?;
-    let before_ids = identities(&before)?;
     if !dry_run {
         // A protected or unknown volume is not a safe automated resize target.
         for volume in ["C".to_string(), letter.clone()] {
@@ -110,13 +146,16 @@ pub fn run_admin(
         }
     }
 
-    let room = apply::room_of(&letter)?;
-    let partitions = space::install_space(
-        &format!("{letter}:"),
-        room,
-        linux_bytes,
-        shared_bytes,
-    )?;
+    // Recheck size and identity after the verified image was inspected; any
+    // discrepancy fails before the first new partition.
+    let current = probe::disk_of_letter(&letter).ok_or("The selected disk couldn't be read again.")?;
+    if identities(&current)? != before_ids {
+        return Err("The selected disk changed during preflight. No partitions were modified.".into());
+    }
+    let fresh = selected_plan(&letter, &current, linux_bytes, shared_bytes)?;
+    if partitions != fresh {
+        return Err("The selected drive's shrink plan changed. No partitions were modified.".into());
+    }
     run_plan(&format!("install {distro_id}: partitions"), &partitions, dry_run)?;
 
     if dry_run {
@@ -233,13 +272,17 @@ pub fn install(
             distro.min_gib
         ));
     }
-    let linux_bytes = install_safety::gigabytes(linux_gib)?;
-    let shared_bytes = install_safety::gigabytes(shared_gib)?;
+    install_safety::gigabytes(linux_gib)?;
+    install_safety::gigabytes(shared_gib)?;
     install_flow(
         dry_run,
         || {
-            preflight()?;
-            space::install_space(&format!("{letter}:"), apply::room_of(&letter)?, linux_bytes, shared_bytes)?;
+            require_validated_install(distro)?;
+            if !probe::is_uefi() {
+                return Err("Windows is not running in UEFI mode".into());
+            }
+            // The authoritative, read-only shrink and health checks run in
+            // the elevated helper against the selected volume, not C:.
             Ok(())
         },
         || get_image(distro, progress, cancel),
@@ -270,6 +313,40 @@ pub fn install(
 #[cfg(test)]
 mod practice_tests {
     use super::*;
+
+    fn test_disk(letter: &str, current: u64, floor: Option<u64>) -> probe::Disk {
+        probe::Disk {
+            style: "GPT".into(), size: current, model: "disposable test disk".into(),
+            partitions: vec![probe::Partition {
+                number: 1, letter: Some(letter.into()), offset: 1_048_576,
+                size: current, kind: "Basic".into(), guid: Some("11111111-1111-1111-1111-111111111111".into()),
+            }],
+            shrink_floor: floor, c_free: Some(current / 2), c_size: Some(current),
+            sector_bytes: 512, bus: "NVMe".into(),
+        }
+    }
+
+    #[test]
+    fn selected_f_volume_not_c_can_supply_the_install() {
+        let chosen = test_disk("F", 500_000_000_000, Some(200_000_000_000));
+        let plan = selected_plan("F", &chosen, 100_000_000_000, 32_000_000_000).unwrap();
+        assert!(matches!(&plan.steps[0].op, Op::ShrinkVolume { drive, bytes } if drive == "F:" && *bytes == 144_000_000_000));
+        assert!(selected_plan("C", &chosen, 100_000_000_000, 0).is_err());
+    }
+
+    #[test]
+    fn unknown_shrink_limit_is_not_zero_space() {
+        let chosen = test_disk("F", 500_000_000_000, None);
+        let err = selected_plan("F", &chosen, 100_000_000_000, 0).unwrap_err();
+        assert!(err.contains("F: shrink limit could not be measured"));
+    }
+
+    #[test]
+    fn unvalidated_catalog_distros_cannot_reach_real_install() {
+        for distro in crate::catalog::DISTROS {
+            assert!(require_validated_install(distro).is_err());
+        }
+    }
 
     #[test]
     fn practice_downloads_without_disk_preflight_or_elevation() {

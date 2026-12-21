@@ -475,10 +475,7 @@ pub fn room() -> Result<crate::space::Room, String> {
 /// The same for any volume: what it is now and the least Windows says it can be.
 pub fn room_of(letter: &str) -> Result<crate::space::Room, String> {
     let d = probe::disk_of_letter(letter).ok_or("this PC's disk couldn't be read")?;
-    match (d.c_size, d.shrink_floor) {
-        (Some(current), Some(floor)) => Ok(crate::space::Room { current, floor }),
-        _ => Err("Windows didn't say how far its volume can shrink".into()),
-    }
+    d.checked_room().ok_or_else(|| format!("{letter}: Windows could not determine the shrink limit; administrator access may be required"))
 }
 
 /// Asks the elevated helper to make room. Only the two sizes cross the prompt: the helper

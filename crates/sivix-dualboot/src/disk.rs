@@ -67,10 +67,7 @@ fn disk() -> Result<Disk, String> {
 }
 
 fn room(d: &Disk) -> Result<Room, String> {
-    match (d.c_size, d.shrink_floor) {
-        (Some(current), Some(floor)) => Ok(Room { current, floor }),
-        _ => Err("Windows didn't say how far its volume can shrink".into()),
-    }
+    d.checked_room().ok_or_else(|| "Windows could not determine the selected volume's shrink limit".into())
 }
 
 /// The partition number a start offset belongs to, and whether it is safe to remove.

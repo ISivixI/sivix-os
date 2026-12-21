@@ -242,12 +242,18 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// What a shrink could actually hand over.
-    pub fn shrinkable(&self) -> u64 {
+    /// Windows' measured partition bounds. Unknown limits are not zero room.
+    pub fn checked_room(&self) -> Option<crate::space::Room> {
         match (self.c_size, self.shrink_floor) {
-            (Some(size), Some(floor)) if size > floor => size - floor,
-            _ => 0,
+            (Some(current), Some(floor)) if floor > 0 && current >= floor =>
+                Some(crate::space::Room { current, floor }),
+            _ => None,
         }
+    }
+
+    /// Raw shrinkable bytes, for older status consumers.
+    pub fn shrinkable(&self) -> u64 {
+        self.checked_room().map(|r| r.current - r.floor).unwrap_or(0)
     }
 }
 
@@ -264,12 +270,13 @@ pub fn disk_of_letter(letter: &str) -> Option<Disk> {
         return None;
     }
     let script = format!(
-        "$d = Get-Partition -DriveLetter {l} | Get-Disk; \
+        "$target = Get-Partition -DriveLetter {l} -ErrorAction Stop; \
+         $d = $target | Get-Disk -ErrorAction Stop; \
          $p = Get-Partition -DiskNumber $d.Number | Select-Object PartitionNumber,DriveLetter,Offset,Size,Type,Guid; \
          $s = Get-PartitionSupportedSize -DriveLetter {l} -ErrorAction SilentlyContinue; \
          $v = Get-Volume -DriveLetter {l}; \
          [pscustomobject]@{{ style = $d.PartitionStyle.ToString(); size = $d.Size; model = $d.FriendlyName; \
-           parts = @($p); floor = $s.SizeMin; cfree = $v.SizeRemaining; csize = $v.Size; \
+           parts = @($p); floor = $s.SizeMin; cfree = $v.SizeRemaining; csize = $target.Size; \
            sector = $d.LogicalSectorSize; bus = $d.BusType.ToString() }} \
          | ConvertTo-Json -Depth 4 -Compress"
     );
@@ -451,6 +458,36 @@ pub fn bitlocker_on(drive: &str) -> Option<bool> {
     None
 }
 
+/// Check the selected filesystem without repairing, dismounting or scheduling
+/// anything. This must run in the elevated installer, not the desktop process.
+pub fn check_volume_health(letter: &str) -> Result<(), String> {
+    let letter = crate::install_safety::normalize_drive(letter)?;
+    let volume = storage_json(&format!(
+        "$v = Get-Volume -DriveLetter {letter} -ErrorAction Stop; [pscustomobject]@{{ fs = [string]$v.FileSystem; health = [string]$v.HealthStatus }} | ConvertTo-Json -Compress"
+    )).ok_or_else(|| format!("{letter}: volume health could not be read"))?;
+    if !volume.get("fs").and_then(Value::as_str).is_some_and(|fs| fs.eq_ignore_ascii_case("NTFS")) {
+        return Err(format!("{letter}: the selected volume must be NTFS"));
+    }
+    if !volume.get("health").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case("Healthy")) {
+        return Err(format!("{letter}: Windows did not report a healthy volume"));
+    }
+    // Microsoft documents CHKDSK without repair parameters as read-only.
+    // Only exit code 0 means that no filesystem errors were found.
+    let exe = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32").join("chkdsk.exe");
+    let output = Command::new(exe).arg(format!("{letter}:"))
+        .stdin(Stdio::null()).creation_flags(NO_WINDOW).output()
+        .map_err(|e| format!("{letter}: read-only CHKDSK could not start: {e}"))?;
+    let code = output.status.code();
+    log::line(&format!("dualboot: read-only CHKDSK on {letter}: returned {code:?}"));
+    if code == Some(0) {
+        Ok(())
+    } else {
+        Err(format!("{letter}: read-only CHKDSK did not pass (exit {code:?}). No repair was attempted."))
+    }
+}
+
 /// Whether Windows itself believes it can hibernate (`powercfg /a`).
 pub fn hibernate_available() -> bool {
     let Some(text) = run("powercfg.exe", &["/a"]) else {
@@ -529,14 +566,11 @@ pub fn report() -> Report {
             } else {
                 Finding::bad("gpt", format!("{} — Linux can't boot from this", d.style))
             });
-            let room = d.shrinkable();
-            f.push(if room >= 30_000_000_000 {
-                Finding::ok("space", format!("{:.0} GB can be freed", room as f64 / 1e9))
-            } else {
-                Finding::bad(
-                    "space",
-                    format!("only {:.0} GB can be freed", room as f64 / 1e9),
-                )
+            f.push(match d.checked_room() {
+                Some(room) if room.available() >= 30_000_000_000 =>
+                    Finding::ok("space", format!("C: {:.0} GB can be freed while retaining headroom", room.available() as f64 / 1e9)),
+                Some(room) => Finding::bad("space", format!("C: only {:.0} GB can be freed while retaining headroom", room.available() as f64 / 1e9)),
+                None => Finding::bad("space", "C: shrink limit could not be measured; administrator access may be required"),
             });
         }
         None => {
@@ -545,8 +579,8 @@ pub fn report() -> Report {
         }
     }
 
-    // chkdsk is slow and needs its own screen, so until it has been run this stays failed.
-    f.push(Finding::bad("healthy", "not checked yet"));
+    // A general status report is not an elevated filesystem scan.
+    f.push(Finding::bad("healthy", "a read-only administrator filesystem check is required"));
 
     log::line(&format!(
         "dualboot: {} firmware entries, boot order {:?}, next {:?}",

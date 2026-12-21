@@ -56,7 +56,7 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         id: "gpt",
-        title: "The system drive uses GPT",
+        title: "The selected drive uses GPT",
         why: "An MBR drive holds at most four partitions and can't carry an EFI system partition, so Linux has nowhere to boot from.",
         gate: Gate::Disk,
         severity: Severity::Blocker,
@@ -72,7 +72,7 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         id: "space",
-        title: "There is room to shrink Windows",
+        title: "The selected partition has shrinkable space",
         why: "Linux needs its own partition, and Windows can only give back space it isn't using.",
         gate: Gate::Disk,
         severity: Severity::Blocker,
@@ -80,11 +80,11 @@ pub const CHECKS: &[Check] = &[
     },
     Check {
         id: "healthy",
-        title: "The Windows partition is healthy",
+        title: "The selected partition passed its filesystem check",
         why: "Shrinking a partition with filesystem errors on it can lose data. Windows' own check has to pass first.",
         gate: Gate::Disk,
         severity: Severity::Blocker,
-        fixable: true,
+        fixable: false,
     },
     Check {
         id: "linux-entry",
