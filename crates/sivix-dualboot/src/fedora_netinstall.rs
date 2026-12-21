@@ -172,4 +172,18 @@ mod tests {
     #[test] fn unknown_boot_layout_is_refused() {
         assert!(grub("linux /other/vmlinuz\ninitrd /other/initrd").is_err());
     }
+
+    // Parse the actual generated shell script on the Linux CI runner without
+    // executing the device inspection or running an installer.
+    #[cfg(unix)]
+    #[test] fn generated_pre_script_has_valid_bash_syntax() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let ks = kickstart(&input()).unwrap();
+        let script = ks.split_once("\n#!/bin/bash\n").unwrap().1.split_once("\n%end\n").unwrap().0;
+        let mut bash = Command::new("bash").args(["-n", "-s"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        bash.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(bash.wait().unwrap().success());
+    }
 }

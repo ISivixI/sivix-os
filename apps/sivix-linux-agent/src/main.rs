@@ -12,6 +12,7 @@
 //! A clean shutdown of Linux and boot into Windows is a separate explicit action.
 
 mod efi;
+mod sleep_policy;
 
 use std::process::{Command, Stdio};
 
@@ -63,6 +64,12 @@ fn hibernation_ready() -> Result<(), String> {
     if resume.trim() == "0:0" || resume.trim().is_empty() {
         return Err("no resume device is set, so Linux would start from scratch".into());
     }
+    let modes = std::fs::read_to_string("/sys/power/disk")
+        .map_err(|_| "the kernel does not expose its hibernation modes".to_string())?;
+    let config = run("systemd-analyze", &["cat-config", "systemd/sleep.conf"])?;
+    sleep_policy::reboot_mode(&modes, &config)?;
+    let mounts = run("findmnt", &["--raw", "--noheadings", "--output", "FSTYPE,OPTIONS,TARGET"])?;
+    sleep_policy::shared_volumes_clear(&mounts)?;
     Ok(())
 }
 

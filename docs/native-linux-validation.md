@@ -19,6 +19,9 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
 - The Linux agent defaults to hibernation. If it is unavailable, the switch
   stops before BootNext is set. A deliberate --shutdown action performs a
   clean Linux restart into Windows; it does not preserve the Linux session.
+- Linux now checks the kernel's reboot hibernation mode, effective systemd
+  sleep configuration, and potentially shared writable NTFS/FAT/exFAT mounts
+  before setting BootNext. The dedicated sleep policy is not installed yet.
 - The existing Fedora and Bazzite automatic-install routes are blocked from
   real partition changes until supported, validated installers are in place.
 
@@ -32,8 +35,12 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
    https://anaconda-installer.readthedocs.io/en/latest/user-guide/troubleshooting/common-bugs.html
 2. Bazzite: choose a supported image deployment and exact partition scheme,
    including Btrfs, boot and EFI requirements. Its existing ImageDeploy entry
-   does not supply an unattended installation configuration.
+   does not supply an unattended installation configuration. The documented
+   Fedora Silverblue-to-Bazzite GNOME rebase is another native installation
+   candidate, but requires a separately verified dependency, signed image,
+   compatible GPU variant, and Secure Boot key enrollment path.
    https://docs.bazzite.gg/General/Installation_Guide/manual_partitioning/
+   https://docs.bazzite.gg/General/Installation_Guide/alternate-install-guide/
 3. Integrate the companion on Linux, including controlled privileges for
    BootNext, install verification, and the GNOME top-bar menu. Proposed action
    design: **Switch to Windows** (preserves Linux), **Shut down Linux and switch
@@ -44,6 +51,11 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
    before making the no-power-button promise. BootNext alone is not proof of a
    seamless switch or of an installed OS.
    https://learn.microsoft.com/windows/win32/power/system-power-states
+   For a disposable Linux test guest only, a sleep.conf.d drop-in can use
+   `[Sleep]`, an empty `HibernateMode=` reset, and `HibernateMode=reboot`.
+   This is system-wide, so the eventual installer must isolate the setting
+   to switching or explicitly account for its effect on ordinary hibernation.
+   https://www.freedesktop.org/software/systemd/man/latest/systemd-sleep.conf.html
 5. Unmount/flush any read-write shared volumes before either OS hibernates;
    do not permit the other side to write a filesystem frozen by hibernation.
    Verify safe cleanup and rollback for failed/partial installs.
