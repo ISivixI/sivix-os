@@ -152,7 +152,7 @@ pub fn stage(
             let esp_guid = answers.esp.strip_prefix("/dev/disk/by-partuuid/").ok_or("No verified EFI partition GUID.")?;
             let iso_name = iso.file_name().and_then(|n| n.to_str()).ok_or("Invalid Fedora ISO filename.")?;
             let settings = fedora_netinstall::FedoraInstall {
-                iso_name, root_guid, esp_guid, root_bytes: linux_bytes,
+                iso_name, root_guid, esp_guid, staging_guid: &target.guid, root_bytes: linux_bytes,
                 locale: &answers.locale, keyboard: &answers.keyboard, timezone: &answers.timezone,
             };
             Some((config, fedora_netinstall::kickstart(&settings)?))

@@ -184,6 +184,10 @@ pub fn run_admin(
     let answers = answers_for(&windows, &root.guid)?;
     let loader = stage::stage(distro, iso, &target, &answers, linux_bytes)?;
     debug_assert_eq!(loader, LOADER);
+    if distro.id == "fedora" {
+        let esp = answers.esp.strip_prefix("/dev/disk/by-partuuid/").ok_or("Missing EFI identity")?;
+        crate::proof::record_pending(&root.guid, esp, &target.guid)?;
+    }
 
     let boot = Plan {
         steps: vec![

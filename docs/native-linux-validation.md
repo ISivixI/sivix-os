@@ -123,3 +123,6 @@ without any external dependencies:
     rustc --edition 2021 --test crates/sivix-dualboot/src/install_safety.rs -o safety-tests
 
 Run only the resulting test harnesses (not the actual boot helper) on the host.
+
+### First-boot guard
+An ISO download and existing firmware descriptions are not installation evidence. Fedora writes a receipt only on its first boot, after checking the exact root and EFI partition GUIDs; Windows then validates the receipt, staging and root partitions, and exact active Fedora shim. The real switch is lab-only, independently of the practice setting; BootNext is read back before power changes. This guard does not establish that a particular firmware resumes cross-OS hibernation successfully. The disposable VM must validate the full sequence before a physical-PC build is enabled.

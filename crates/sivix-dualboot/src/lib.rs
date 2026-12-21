@@ -29,6 +29,7 @@ pub mod checks;
 pub mod iso;
 pub mod install_safety;
 pub mod lab;
+pub mod proof;
 pub mod fedora_netinstall;
 pub mod journal;
 pub mod plan;

@@ -73,7 +73,10 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
 /// have been tampered with: anything that writes to a disk is refused outright, and the
 /// disk work gets its own verb with its own confirmation when it exists.
 pub fn allowed_in_helper(op: &Op) -> bool {
-    !op.touches_disk()
+    !op.touches_disk() && !matches!(op,
+        Op::SetBootNext { .. } | Op::ClearBootNext | Op::SetBootOrder { .. } |
+        Op::CreateBootEntry { .. } | Op::DeleteBootEntry { .. } | Op::BootNextCreated |
+        Op::HibernateWindows | Op::Reboot)
 }
 
 pub struct Runner {
@@ -202,7 +205,16 @@ impl Runner {
                 if !probe::enable_firmware_privilege() {
                     return Err("this PC wouldn't grant the firmware privilege".into());
                 }
-                write_var("BootNext", &entry.to_le_bytes())
+                let previous = probe::read_var("BootNext");
+                let expected = entry.to_le_bytes();
+                write_var("BootNext", &expected)?;
+                if probe::read_var("BootNext").as_deref() != Some(expected.as_slice()) {
+                    return match write_var("BootNext", previous.as_deref().unwrap_or(&[])) {
+                        Ok(()) => Err("The firmware did not confirm BootNext. The previous setting was restored; Windows will not hibernate.".into()),
+                        Err(e) => Err(format!("The firmware did not confirm BootNext and restoring it failed: {e}. Windows will not hibernate.")),
+                    };
+                }
+                Ok(())
             }
             Op::ClearBootNext => {
                 if !probe::enable_firmware_privilege() {
@@ -306,6 +318,16 @@ fn save_journal(journal: &Journal) -> Result<(), String> {
 
 /// Carries out a plan and keeps its journal. Returns the error of the step that stopped it.
 pub fn run_plan(what: &str, plan: &Plan, dry_run: bool) -> Result<(), String> {
+    if !dry_run && what == "switch-to-linux" {
+        let verified = crate::proof::real_switch_entry()?;
+        let targets: Vec<u16> = plan.steps.iter().filter_map(|s| match &s.op {
+            Op::SetBootNext { entry } => Some(*entry),
+            _ => None,
+        }).collect();
+        if targets.as_slice() != [verified] || plan.touches_disk() {
+            return Err("Switch plan does not match the verified Linux installation.".into());
+        }
+    }
     let mut runner = Runner::new(what, dry_run);
     let result = runner.run(plan);
     if dry_run {

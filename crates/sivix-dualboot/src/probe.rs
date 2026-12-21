@@ -521,11 +521,9 @@ pub fn report() -> Report {
     } else {
         (Vec::new(), Vec::new(), None)
     };
-    let linux = boot::pick(&entries, &order, boot::Os::Linux);
-    f.push(match linux {
-        Some(id) => Finding::ok("linux-entry", format!("{} is bootable", boot::var_name(id))),
-        None if !privileged => Finding::bad("linux-entry", "the firmware entries couldn't be read"),
-        None => Finding::bad("linux-entry", "no Linux entry in the firmware yet"),
+    f.push(match crate::proof::verified_entry() {
+        Ok(id) => Finding::ok("linux-entry", format!("{} matches the first-boot receipt", boot::var_name(id))),
+        Err(why) => Finding::bad("linux-entry", why),
     });
 
     f.push(if hibernate_on() && hibernate_available() {

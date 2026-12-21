@@ -188,8 +188,8 @@ pub struct Config {
     /// Native Linux writes nothing to the firmware or the disks: every step is logged as
     /// if it had run. On until the feature is finished.
     pub dualboot_dry_run: bool,
-    /// A Linux entry was found in the firmware the last time Sivix looked. The shell can't
-    /// read the firmware itself, so this is what the Linux menu's status dot goes by.
+    /// The last elevated check found a first-boot receipt and matching EFI entry.
+    /// This cached UI status is never sufficient authorization to switch.
     pub linux_installed: bool,
 }
 

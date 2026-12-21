@@ -40,6 +40,7 @@ pub struct FedoraInstall<'a> {
     pub iso_name: &'a str,
     pub root_guid: &'a str,
     pub esp_guid: &'a str,
+    pub staging_guid: &'a str,
     pub root_bytes: u64,
     pub locale: &'a str,
     pub keyboard: &'a str,
@@ -53,7 +54,8 @@ pub fn kickstart(a: &FedoraInstall<'_>) -> Result<String, String> {
     let release = release_from_iso(a.iso_name)?;
     let root = guid(a.root_guid)?;
     let esp = guid(a.esp_guid)?;
-    if root == esp || a.root_bytes < 25_000_000_000 {
+    let staging = guid(a.staging_guid)?;
+    if root == esp || root == staging || esp == staging || a.root_bytes < 25_000_000_000 {
         return Err("The EFI and Linux partitions must be separate and Linux must have enough room.".into());
     }
     let locale = safe_arg(a.locale, "locale")?;
@@ -101,6 +103,54 @@ printf 'bootloader --boot-drive=%s\n' "$esp_disk" >> /tmp/sivix-storage.ks
 gnome-initial-setup
 efibootmgr
 %end
+%post --erroronfail --log=/root/sivix-post.log
+#!/bin/bash
+set -euo pipefail
+install -d -m 0755 /usr/local/libexec /var/lib/sivix /etc/systemd/system/multi-user.target.wants
+cat > /usr/local/libexec/sivix-firstboot-receipt <<'SIVIX_SCRIPT'
+#!/bin/bash
+set -euo pipefail
+[[ ! -e /var/lib/sivix/firstboot-receipt.done ]] || exit 0
+root=$(readlink -e "$(findmnt -n -o SOURCE /)")
+esp=$(readlink -e "$(findmnt -n -o SOURCE /boot/efi)")
+stage=$(readlink -e /dev/disk/by-partuuid/{staging})
+[[ "$(lsblk -dn -o PARTUUID "$root" | tr A-F a-f)" == "{root}" ]]
+[[ "$(lsblk -dn -o PARTUUID "$esp" | tr A-F a-f)" == "{esp}" ]]
+[[ -f /boot/efi/EFI/fedora/shimx64.efi ]]
+[[ -b "$stage" && "$stage" != "$root" && "$stage" != "$esp" ]]
+[[ "$(blkid -s TYPE -o value "$stage")" == "vfat" ]]
+[[ "$(blkid -s LABEL -o value "$stage")" == "SIVIXINST" ]]
+! findmnt -rn -S "$stage" >/dev/null
+mountpoint=$(mktemp -d /run/sivix-proof.XXXXXX)
+cleanup() {{
+    if mountpoint -q "$mountpoint"; then umount "$mountpoint"; fi
+    rmdir "$mountpoint"
+}}
+trap cleanup EXIT
+mount -t vfat -o rw,nodev,nosuid,noexec "$stage" "$mountpoint"
+printf '%s\n' 'sivix-fedora-firstboot-v1' '{root}' '{esp}' '{staging}' > "$mountpoint/sivix-firstboot.new"
+mv -f "$mountpoint/sivix-firstboot.new" "$mountpoint/sivix-firstboot.txt"
+sync -f "$mountpoint"
+umount "$mountpoint"
+rmdir "$mountpoint"
+trap - EXIT
+touch /var/lib/sivix/firstboot-receipt.done
+SIVIX_SCRIPT
+chmod 0755 /usr/local/libexec/sivix-firstboot-receipt
+cat > /etc/systemd/system/sivix-firstboot-receipt.service <<'SIVIX_UNIT'
+[Unit]
+Description=Confirm the first boot of the Sivix Fedora installation
+After=local-fs.target
+ConditionPathExists=!/var/lib/sivix/firstboot-receipt.done
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/sivix-firstboot-receipt
+[Install]
+WantedBy=multi-user.target
+SIVIX_UNIT
+ln -sfn /etc/systemd/system/sivix-firstboot-receipt.service /etc/systemd/system/multi-user.target.wants/sivix-firstboot-receipt.service
+if command -v restorecon >/dev/null; then restorecon /usr/local/libexec/sivix-firstboot-receipt /etc/systemd/system/sivix-firstboot-receipt.service; fi
+%end
 # The installer remains at its completion screen in this test candidate.
 "#))
 }
@@ -130,9 +180,10 @@ mod tests {
     use super::*;
     const ROOT: &str = "11111111-1111-1111-1111-111111111111";
     const ESP: &str = "22222222-2222-2222-2222-222222222222";
+    const STAGE: &str = "33333333-3333-3333-3333-333333333333";
     const ISO: &str = "Fedora-Everything-netinst-x86_64-45-1.6.iso";
     fn input() -> FedoraInstall<'static> {
-        FedoraInstall { iso_name: ISO, root_guid: ROOT, esp_guid: ESP, root_bytes: 100_000_000_000, locale: "en_US.UTF-8", keyboard: "us", timezone: "America/New_York" }
+        FedoraInstall { iso_name: ISO, root_guid: ROOT, esp_guid: ESP, staging_guid: STAGE, root_bytes: 100_000_000_000, locale: "en_US.UTF-8", keyboard: "us", timezone: "America/New_York" }
     }
     #[test] fn only_matching_network_media_is_accepted() {
         assert_eq!(release_from_iso(ISO), Ok(45));
@@ -148,6 +199,15 @@ mod tests {
         for dangerous in ["clearpart", "autopart", "zerombr", "/dev/sda", "rootpw plaintext"] {
             assert!(!ks.contains(dangerous));
         }
+    }
+    #[test] fn first_boot_evidence_is_bound_to_three_partitions() {
+        let ks = kickstart(&input()).unwrap();
+        assert!(ks.contains(STAGE));
+        assert!(ks.contains("sivix-fedora-firstboot-v1"));
+        assert!(ks.contains("sivix-firstboot-receipt.service"));
+        assert!(ks.contains("findmnt -n -o SOURCE /"));
+        let mut a = input(); a.staging_guid = ROOT;
+        assert!(kickstart(&a).is_err());
     }
     #[test] fn duplicate_guid_or_injected_option_is_refused() {
         let mut a = input(); a.esp_guid = ROOT;
@@ -181,9 +241,14 @@ mod tests {
         use std::process::{Command, Stdio};
         let ks = kickstart(&input()).unwrap();
         let script = ks.split_once("\n#!/bin/bash\n").unwrap().1.split_once("\n%end\n").unwrap().0;
-        let mut bash = Command::new("bash").args(["-n", "-s"])
-            .stdin(Stdio::piped()).spawn().unwrap();
-        bash.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
-        assert!(bash.wait().unwrap().success());
+        let post = ks.split_once("%post ").unwrap().1.split_once("\n%end").unwrap().0;
+        let post = post.split_once("\n").unwrap().1;
+        let firstboot = post.split_once("<<'SIVIX_SCRIPT'\n").unwrap().1.split_once("\nSIVIX_SCRIPT").unwrap().0;
+        for script in [script, post, firstboot] {
+            let mut bash = Command::new("bash").args(["-n", "-s"])
+                .stdin(Stdio::piped()).spawn().unwrap();
+            bash.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            assert!(bash.wait().unwrap().success());
+        }
     }
 }

@@ -156,10 +156,7 @@ pub fn check_cli() {
     }
     // The shell can't read the firmware itself, so what was found here is remembered for
     // the Linux menu's status dot.
-    let installed = probe::is_uefi() && probe::enable_firmware_privilege() && {
-        let (entries, order, _) = probe::boot_entries();
-        boot::pick(&entries, &order, Os::Linux).is_some()
-    };
+    let installed = sivix_dualboot::proof::verified_entry().is_ok();
     let mut cfg = sivix_core::config::Config::load();
     if cfg.linux_installed != installed {
         cfg.linux_installed = installed;
@@ -179,7 +176,7 @@ use sivix_dualboot::{apply, Plan};
 
 /// What Sivix would do, or does, to hand the machine to Linux. The plan is built here so
 /// the caller can show it before anything happens.
-pub fn switch_plan(hibernate_wanted: bool) -> Result<(Plan, u16), String> {
+pub fn switch_plan(hibernate_wanted: bool, for_real: bool) -> Result<(Plan, u16), String> {
     if !probe::is_uefi() {
         return Err("This PC started in legacy BIOS mode, so there is no boot variable to set.".into());
     }
@@ -189,9 +186,11 @@ pub fn switch_plan(hibernate_wanted: bool) -> Result<(Plan, u16), String> {
                 .into(),
         );
     }
-    let (entries, order, _) = probe::boot_entries();
-    let entry = boot::pick(&entries, &order, Os::Linux)
-        .ok_or("There is no Linux entry in this PC's firmware yet.")?;
+    let entry = if for_real {
+        sivix_dualboot::proof::real_switch_entry()?
+    } else {
+        sivix_dualboot::proof::verified_entry()?
+    };
     let state = State {
         hibernate_on: probe::hibernate_on(),
         fast_startup_on: probe::fast_startup_on(),
@@ -232,6 +231,10 @@ pub fn switch_cli(for_real: bool, hibernate: bool) {
         return;
     }
 
+    if for_real && !cfg!(feature = "native-vm-lab") {
+        switch_feedback("Native switching is not yet validated for physical PCs. Downloading the installer is not a Linux installation. No boot or power settings were changed.", true);
+        return;
+    }
     if probe::is_uefi() && !probe::enable_firmware_privilege() {
         if std::env::args().any(|arg| arg == "--switch-elevated") {
             switch_feedback("Windows did not grant the firmware privilege. Nothing was changed.", for_real);
@@ -259,7 +262,7 @@ pub fn switch_cli(for_real: bool, hibernate: bool) {
         return;
     }
 
-    let (plan, entry) = match switch_plan(hibernate) {
+    let (plan, entry) = match switch_plan(hibernate, for_real) {
         Ok(p) => p,
         Err(why) => {
             switch_feedback(&format!("Can't switch: {why}"), for_real);
