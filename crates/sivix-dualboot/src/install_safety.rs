@@ -128,9 +128,35 @@ pub fn identify_new<'a>(
     Ok((root, installer))
 }
 
+/// Writes a file that may already be there and marked read-only. Everything copied off a
+/// disc image keeps that mark, and Windows refuses to overwrite such a file.
+pub fn write_over(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions)?;
+        }
+    }
+    std::fs::write(path, contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_copy_from_the_image_can_be_replaced() {
+        let path = std::env::temp_dir().join(format!("sivix-write-over-{}.cfg", std::process::id()));
+        write_over(&path, "from the image").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        write_over(&path, "ours").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ours");
+        assert!(!std::fs::metadata(&path).unwrap().permissions().readonly());
+        std::fs::remove_file(path).unwrap();
+    }
     fn part(n: u32, offset: u64, size: u64, letter: Option<&str>) -> PartitionIdentity {
         PartitionIdentity { guid: format!("00000000-0000-0000-0000-{n:012x}"), offset: offset * GB, size: size * GB, letter: letter.map(str::to_string) }
     }

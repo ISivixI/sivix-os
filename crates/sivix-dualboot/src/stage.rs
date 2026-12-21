@@ -187,15 +187,15 @@ pub fn stage(
         ))?;
         if let Some((config, kickstart, agent)) = fedora {
             let dest = PathBuf::from(format!("{}:\\", target.letter));
-            std::fs::write(dest.join("EFI/BOOT/grub.cfg"), config)
+            install_safety::write_over(&dest.join("EFI/BOOT/grub.cfg"), &config)
                 .map_err(|e| format!("Couldn't write Fedora's boot configuration: {e}"))?;
-            std::fs::write(dest.join("sivix.ks"), kickstart)
+            install_safety::write_over(&dest.join("sivix.ks"), &kickstart)
                 .map_err(|e| format!("Couldn't write Fedora's Kickstart: {e}"))?;
             std::fs::copy(&agent, dest.join(AGENT_FILE))
                 .map_err(|e| format!("Couldn't copy the Linux companion: {e}"))?;
         } else if let Some((file, text)) = answers::build(distro, answers) {
             let path = PathBuf::from(format!("{}:\\{file}", target.letter));
-            std::fs::write(&path, text)
+            install_safety::write_over(&path, &text)
                 .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
             log::line(&format!("dualboot stage: wrote {}", path.display()));
         }
