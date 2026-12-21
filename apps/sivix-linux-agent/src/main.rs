@@ -55,6 +55,11 @@ fn boot_state() -> Result<efi::Boot, String> {
 /// Whether this system can actually hibernate: the kernel has to offer `disk`, and a
 /// resume device has to be configured, or the machine comes back from nothing.
 fn hibernation_ready() -> Result<(), String> {
+    // Secure Boot lockdown often disables kernel swsusp. Never change it here.
+    let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
+    if lockdown.contains("[integrity]") || lockdown.contains("[confidentiality]") {
+        return Err("kernel lockdown prevents unencrypted hibernation; no security settings were changed".into());
+    }
     let states = std::fs::read_to_string("/sys/power/state")
         .map_err(|_| "the kernel doesn't expose its sleep states".to_string())?;
     if !states.split_whitespace().any(|s| s == "disk") {
@@ -63,6 +68,25 @@ fn hibernation_ready() -> Result<(), String> {
     let resume = std::fs::read_to_string("/sys/power/resume").unwrap_or_default();
     if resume.trim() == "0:0" || resume.trim().is_empty() {
         return Err("no resume device is set, so Linux would start from scratch".into());
+    }
+    let offset = std::fs::read_to_string("/sys/power/resume_offset").unwrap_or_default();
+    if offset.trim().parse::<u64>().ok().filter(|n| *n > 0).is_none() {
+        return Err("the persistent swapfile resume offset is not configured".into());
+    }
+    let swaps = run("swapon", &["--show", "--noheadings", "--raw", "--bytes", "--output", "NAME,SIZE,USED"])?;
+    let free = swaps.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "/sivix-hibernate.swap" { return None; }
+        let size: u64 = fields.next()?.parse().ok()?;
+        let used: u64 = fields.next()?.parse().ok()?;
+        Some(size.saturating_sub(used))
+    }).next().ok_or("the Sivix persistent swapfile is not active")?;
+    let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|_| "cannot determine RAM")?;
+    let ram = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024)).ok_or("cannot determine RAM")?;
+    if free < ram {
+        return Err("not enough free persistent swap to preserve this Linux session".into());
     }
     let modes = std::fs::read_to_string("/sys/power/disk")
         .map_err(|_| "the kernel does not expose its hibernation modes".to_string())?;
@@ -96,7 +120,18 @@ fn switch_to_windows_with(
         return Ok(());
     }
     execute("efibootmgr", &["--bootnext", &next])?;
-    println!("Windows will start next. Boot{next}.");
+    // A successful utility exit does not prove the firmware accepted the value.
+    let verified = execute("efibootmgr", &["-v"]).ok()
+        .is_some_and(|s| efi::parse(&s).next == Some(entry));
+    if !verified {
+        let restore = match boot.next {
+            Some(previous) => execute("efibootmgr", &["--bootnext", &format!("{previous:04X}")]),
+            None => execute("efibootmgr", &["--delete-bootnext"]),
+        };
+        return Err(if restore.is_ok() { "Firmware did not confirm BootNext. Previous boot target restored; Linux stayed running.".into() }
+            else { "Firmware did not confirm BootNext and restore failed. Linux stayed running; check boot variables.".into() });
+    }
+    println!("Windows is the verified next boot target. Boot{next}.");
     if let Err(why) = execute("systemctl", &[action]) {
         // Don't leave an unintended one-time Windows boot after a refusal.
         let restored = match boot.next {
@@ -112,7 +147,22 @@ fn switch_to_windows_with(
 }
 
 fn switch_to_windows(dry_run: bool, shutdown: bool) -> Result<(), String> {
-    switch_to_windows_with(&boot_state()?, hibernation_ready(), dry_run, shutdown, run)
+    let mut boot = boot_state()?;
+    if !dry_run {
+        // The experimental installed companion must remain restricted to the
+        // disposable Hyper-V guest, like the Windows installer.
+        let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+        let model = std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
+        let marker = std::fs::read_to_string("/etc/sivix/lab").unwrap_or_default();
+        if vendor.trim() != "Microsoft Corporation" || model.trim() != "Virtual Machine"
+            || marker.trim() != "SIVIX-HYPERV-LAB" || !std::path::Path::new("/sys/firmware/efi").is_dir() {
+            return Err("Real switching is not yet enabled outside a verified Sivix Hyper-V test guest.".into());
+        }
+        let guid = std::fs::read_to_string("/etc/sivix/install-esp").map_err(|_| "missing installation EFI identity")?;
+        let selected = boot.windows_on_esp(Some(guid.trim())).ok_or("no Windows EFI loader matches the installation's EFI partition")?;
+        boot.entries.retain(|e| e.id == selected);
+    }
+    switch_to_windows_with(&boot, hibernation_ready(), dry_run, shutdown, run)
 }
 
 fn status() -> Result<(), String> {
@@ -208,9 +258,10 @@ mod switching_tests {
     fn hibernate_is_the_default() {
         let mut calls = Vec::new();
         switch_to_windows_with(&windows(None), Ok(()), false, false, |p, args| {
-            calls.push(format!("{p} {}", args.join(" "))); Ok(String::new())
+            calls.push(format!("{p} {}", args.join(" ")));
+            Ok(if args == ["-v"] { "BootNext: 0001".into() } else { String::new() })
         }).unwrap();
-        assert_eq!(calls, ["efibootmgr --bootnext 0001", "systemctl hibernate"]);
+        assert_eq!(calls, ["efibootmgr --bootnext 0001", "efibootmgr -v", "systemctl hibernate"]);
     }
 
     #[test]
@@ -225,9 +276,10 @@ mod switching_tests {
     fn explicit_shutdown_is_a_clean_reboot_into_windows() {
         let mut calls = Vec::new();
         switch_to_windows_with(&windows(None), Err("no swap".into()), false, true, |p, args| {
-            calls.push(format!("{p} {}", args.join(" "))); Ok(String::new())
+            calls.push(format!("{p} {}", args.join(" ")));
+            Ok(if args == ["-v"] { "BootNext: 0001".into() } else { String::new() })
         }).unwrap();
-        assert_eq!(calls, ["efibootmgr --bootnext 0001", "systemctl reboot"]);
+        assert_eq!(calls, ["efibootmgr --bootnext 0001", "efibootmgr -v", "systemctl reboot"]);
     }
 
     #[test]
@@ -242,10 +294,21 @@ mod switching_tests {
         let mut calls = Vec::new();
         let result = switch_to_windows_with(&windows(Some(7)), Ok(()), false, false, |p, args| {
             calls.push(format!("{p} {}", args.join(" ")));
-            if p == "systemctl" { Err("refused".into()) } else { Ok(String::new()) }
+            if p == "systemctl" { Err("refused".into()) } else if args == ["-v"] { Ok("BootNext: 0001".into()) } else { Ok(String::new()) }
         });
         assert!(result.is_err());
-        assert_eq!(calls, ["efibootmgr --bootnext 0001", "systemctl hibernate", "efibootmgr --bootnext 0007"]);
+        assert_eq!(calls, ["efibootmgr --bootnext 0001", "efibootmgr -v", "systemctl hibernate", "efibootmgr --bootnext 0007"]);
+    }
+
+    #[test]
+    fn unconfirmed_bootnext_never_hibernates() {
+        let mut calls = Vec::new();
+        let result = switch_to_windows_with(&windows(None), Ok(()), false, false, |p, args| {
+            calls.push(format!("{p} {}", args.join(" ")));
+            Ok(String::new())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, ["efibootmgr --bootnext 0001", "efibootmgr -v", "efibootmgr --delete-bootnext"]);
     }
 
     #[test]
@@ -253,10 +316,11 @@ mod switching_tests {
         let mut calls = Vec::new();
         let result = switch_to_windows_with(&windows(None), Ok(()), false, false, |p, args| {
             calls.push(format!("{p} {}", args.join(" ")));
-            if p == "systemctl" { Err("refused".into()) } else { Ok(String::new()) }
+            if p == "systemctl" { Err("refused".into()) } else if args == ["-v"] { Ok("BootNext: 0001".into()) } else { Ok(String::new()) }
         });
         assert!(result.is_err());
         assert_eq!(calls.last().unwrap(), "efibootmgr --delete-bootnext");
     }
 }
+
 

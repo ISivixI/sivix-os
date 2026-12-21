@@ -94,3 +94,4 @@ mod tests {
         assert!(shared_volumes_clear("ntfs3").is_err());
     }
 }
+

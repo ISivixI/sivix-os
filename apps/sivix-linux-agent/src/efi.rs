@@ -16,9 +16,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn is_windows(&self) -> bool {
-        let p = self.path.to_ascii_lowercase();
-        let d = self.description.to_ascii_lowercase();
-        p.contains("bootmgfw.efi") || d.contains("windows boot manager")
+        self.path.to_ascii_lowercase().contains(r"file(\efi\microsoft\boot\bootmgfw.efi)")
     }
 }
 
@@ -34,7 +32,14 @@ impl Boot {
     /// The entry a switch back to Windows should point at: the first active Windows entry
     /// in boot order, else any active one.
     pub fn windows(&self) -> Option<u16> {
-        let ok = |e: &&Entry| e.active && e.is_windows();
+        self.windows_on_esp(None)
+    }
+
+    // For a Sivix-managed install require the exact recorded EFI partition.
+    pub fn windows_on_esp(&self, esp: Option<&str>) -> Option<u16> {
+        let ok = |e: &&Entry| e.active && e.is_windows() && esp.is_none_or(|guid| {
+            e.path.to_ascii_lowercase().contains(&format!(",gpt,{},", guid.to_ascii_lowercase()))
+        });
         self.order
             .iter()
             .find(|id| self.entries.iter().any(|e| e.id == **id && ok(&e)))
@@ -136,6 +141,13 @@ Boot0005* Windows Boot Manager\tFile(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
     }
 
     #[test]
+    fn description_only_or_wrong_efi_partition_is_not_offered() {
+        let text = "BootOrder: 0001,0002,0003\nBoot0001* Windows Boot Manager\tHD(1,GPT,ab-cd,1,2)/File(\\EFI\\other.efi)\nBoot0002* Windows Boot Manager\tHD(1,GPT,old,1,2)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\nBoot0003* Windows Boot Manager\tHD(1,GPT,ab-cd,1,2)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)";
+        assert_eq!(parse(text).windows_on_esp(Some("ab-cd")), Some(3));
+        assert_eq!(parse(text).windows_on_esp(Some("missing")), None);
+    }
+
+    #[test]
     fn an_inactive_windows_entry_is_not_offered() {
         let text = "BootOrder: 0004\nBoot0004  Windows Boot Manager\tFile(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)\n";
         assert_eq!(parse(text).windows(), None);
@@ -152,3 +164,4 @@ Boot0005* Windows Boot Manager\tFile(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
         assert_eq!(parse("BootNext: 0001\n").next, Some(1));
     }
 }
+
