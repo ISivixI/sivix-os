@@ -44,6 +44,10 @@ jobs:
         run: |
           rustc --edition 2021 --test crates/sivix-dualboot/src/install_safety.rs -o safety-tests
           ./safety-tests
+      - name: Test Fedora network-install configuration
+        run: |
+          rustc --edition 2021 --test crates/sivix-dualboot/src/fedora_netinstall.rs -o fedora-tests
+          ./fedora-tests
       - name: Build native Linux companion
         run: rustc --edition 2021 -C opt-level=2 apps/sivix-linux-agent/src/main.rs -o sivix
       - uses: actions/upload-artifact@v4

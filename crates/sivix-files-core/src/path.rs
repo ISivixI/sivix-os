@@ -99,7 +99,7 @@ mod tests {
         assert_eq!(c[2].1, Path::new("/home/sam/Documents/Reports"));
         let c = breadcrumbs(Path::new("/var/log"), Some(Path::new("/home/sam")));
         let names: Vec<_> = c.iter().map(|x| x.0.as_str()).collect();
-        assert_eq!(names, ["/", "var", "log"]);
+        assert_eq!(names, [std::path::MAIN_SEPARATOR_STR, "var", "log"]);
         let home_only = breadcrumbs(Path::new("/home/sam"), Some(Path::new("/home/sam")));
         assert_eq!(home_only.len(), 1);
     }
@@ -117,3 +117,4 @@ mod tests {
         assert_eq!(parse_user_path("   ", home, env), None);
     }
 }
+

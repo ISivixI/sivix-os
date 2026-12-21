@@ -294,13 +294,14 @@ impl Linux {
     fn blurb(self) -> &'static str {
         match self {
             Linux::No => "Keep Windows exactly as it is. You can add Linux later, from Settings.",
-            Linux::Fedora => "Fedora Workstation with the GNOME desktop. Fresh, polished, close to upstream. Its own space on your drive.",
+            Linux::Fedora => "Fedora Workstation with GNOME, installed on your own partition. Requires internet during installation.",
             Linux::Bazzite => "Bazzite with the GNOME desktop. Built for gaming and NVIDIA cards, and updates can't half-apply.",
         }
     }
     fn size(self) -> String {
         match self.distro() {
             None => "Nothing to download".to_string(),
+            Some(d) if d.id == "fedora" => "About 1 GB + online install".to_string(),
             Some(d) => format!("About {} GB download", (d.download_mib + 512) / 1024),
         }
     }

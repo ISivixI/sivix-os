@@ -28,6 +28,7 @@ pub mod catalog;
 pub mod checks;
 pub mod iso;
 pub mod install_safety;
+pub mod fedora_netinstall;
 pub mod journal;
 pub mod plan;
 pub mod region;

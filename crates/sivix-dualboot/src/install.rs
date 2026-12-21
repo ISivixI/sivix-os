@@ -73,9 +73,8 @@ pub fn run_admin(
     let linux_bytes = install_safety::gigabytes(linux_gib)?;
     let shared_bytes = install_safety::gigabytes(shared_gib)?;
     if !dry_run {
-        // These catalog entries currently use live installer media. Anaconda
-        // does not support unattended Kickstart installs from Fedora Live,
-        // and Bazzite's automated storage/install path has not been implemented.
+        // Fedora's new network installer route is a candidate awaiting a
+        // full VM run. Bazzite's unattended deployment path is not ready.
         // Do not begin irreversible partition changes until each has a verified
         // native installer route.
         if distro.id == "fedora" || distro.id == "bazzite" {
@@ -93,7 +92,7 @@ pub fn run_admin(
         return Err("the image doesn't match the checksum the mirror published".into());
     }
     // Do not shrink a volume and only then discover the ISO cannot be staged.
-    stage::inspect(iso)?;
+    stage::inspect(distro, iso)?;
 
     let before = probe::disk_of_letter(&letter).ok_or("The selected disk couldn't be read.")?;
     let before_ids = identities(&before)?;
@@ -136,7 +135,7 @@ pub fn run_admin(
     )?;
     let target = Target { letter: installer_letter, guid: installer.guid.clone() };
     let answers = answers_for(&windows, &root.guid)?;
-    let loader = stage::stage(distro, iso, &target, &answers)?;
+    let loader = stage::stage(distro, iso, &target, &answers, linux_bytes)?;
     debug_assert_eq!(loader, LOADER);
 
     let boot = Plan {

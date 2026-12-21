@@ -108,15 +108,15 @@ pub const DISTROS: &[Distro] = &[
     Distro {
         id: "fedora",
         name: "Fedora Workstation (GNOME)",
-        tagline: "New GNOME first. Close to how upstream Linux is meant to work.",
-        download_mib: 2600,
+        tagline: "New GNOME first. Network installer (internet required).",
+        download_mib: 1200,
         min_gib: 25,
         recommended_gib: 100,
         unattended: Unattended::Kickstart,
         source: Source::Index {
             url: "https://download.fedoraproject.org/pub/fedora/linux/releases/",
-            path: "*/Workstation/x86_64/iso",
-            iso: "Fedora-Workstation-Live-*.iso",
+            path: "*/Everything/x86_64/iso",
+            iso: "Fedora-Everything-netinst-x86_64-*.iso",
             checksums: "*-CHECKSUM",
         },
         icon: "distributor-logo-fedora",
@@ -323,3 +323,4 @@ mod tests {
         assert!(matches("*", "anything at all"));
     }
 }
+

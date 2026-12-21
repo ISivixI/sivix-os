@@ -17,6 +17,7 @@ use sivix_core::log;
 
 use crate::answers::{self, Answers};
 use crate::catalog::Distro;
+use crate::fedora_netinstall;
 use crate::install_safety;
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -91,11 +92,33 @@ fn inspect_root(root: &str) -> Result<(), String> {
 }
 
 /// Test the verified image *before* any volume is resized. A mount is read-only.
-pub fn inspect(iso: &Path) -> Result<(), String> {
+pub fn inspect(distro: &Distro, iso: &Path) -> Result<(), String> {
     let letter = mount(iso)?;
-    let result = inspect_root(&letter);
+    let result = (|| {
+        inspect_root(&letter)?;
+        if distro.id == "fedora" {
+            inspect_fedora(&letter, iso)?;
+        }
+        Ok(())
+    })();
     let cleanup = unmount(iso);
     result.and(cleanup)
+}
+
+/// Test the actual boot files rather than assuming a future image has the
+/// same directory layout as the last one.
+fn inspect_fedora(letter: &str, iso: &Path) -> Result<String, String> {
+    let name = iso.file_name().and_then(|n| n.to_str()).ok_or("Invalid Fedora ISO filename.")?;
+    fedora_netinstall::release_from_iso(name)?;
+    let root = PathBuf::from(format!("{letter}:\\"));
+    for name in ["images/pxeboot/vmlinuz", "images/pxeboot/initrd.img", "images/install.img"] {
+        if !root.join(name).is_file() {
+            return Err(format!("The Fedora image is missing {name}."));
+        }
+    }
+    let original = std::fs::read_to_string(root.join("EFI/BOOT/grub.cfg"))
+        .map_err(|e| format!("Couldn't read Fedora's EFI boot configuration: {e}"))?;
+    fedora_netinstall::grub(&original)
 }
 
 /// What a staging run has to be told. The partition is named by its drive letter, because
@@ -118,15 +141,35 @@ pub fn stage(
     iso: &Path,
     target: &Target,
     answers: &Answers,
+    linux_bytes: u64,
 ) -> Result<String, String> {
     let letter = mount(iso)?;
     let result = (|| {
         inspect_root(&letter)?;
+        let fedora = if distro.id == "fedora" {
+            let config = inspect_fedora(&letter, iso)?;
+            let root_guid = answers.target.strip_prefix("/dev/disk/by-partuuid/").ok_or("No verified Linux partition GUID.")?;
+            let esp_guid = answers.esp.strip_prefix("/dev/disk/by-partuuid/").ok_or("No verified EFI partition GUID.")?;
+            let iso_name = iso.file_name().and_then(|n| n.to_str()).ok_or("Invalid Fedora ISO filename.")?;
+            let settings = fedora_netinstall::FedoraInstall {
+                iso_name, root_guid, esp_guid, root_bytes: linux_bytes,
+                locale: &answers.locale, keyboard: &answers.keyboard, timezone: &answers.timezone,
+            };
+            Some((config, fedora_netinstall::kickstart(&settings)?))
+        } else {
+            None
+        };
         powershell(&format!(
             "Copy-Item -Path '{letter}:\\*' -Destination '{to}:\\' -Recurse -Force -ErrorAction Stop",
             to = target.letter
         ))?;
-        if let Some((file, text)) = answers::build(distro, answers) {
+        if let Some((config, kickstart)) = fedora {
+            let dest = PathBuf::from(format!("{}:\\", target.letter));
+            std::fs::write(dest.join("EFI/BOOT/grub.cfg"), config)
+                .map_err(|e| format!("Couldn't write Fedora's boot configuration: {e}"))?;
+            std::fs::write(dest.join("sivix.ks"), kickstart)
+                .map_err(|e| format!("Couldn't write Fedora's Kickstart: {e}"))?;
+        } else if let Some((file, text)) = answers::build(distro, answers) {
             let path = PathBuf::from(format!("{}:\\{file}", target.letter));
             std::fs::write(&path, text)
                 .map_err(|e| format!("couldn't write {}: {e}", path.display()))?;

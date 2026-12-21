@@ -24,8 +24,8 @@ a hibernated state. A disposable Gen 2 VM is only the first test environment.
 
 ## Required implementation before release
 
-1. Fedora: replace the unsupported live-image Kickstart approach with a
-   compatible network/standard installer. Verify the Workstation package
+1. Fedora: a Fedora Everything network-install candidate now generates a
+   GUID-bound Kickstart and dedicated GRUB configuration. Verify the Workstation package
    selection, correct loader boot arguments, GPT target matching, EFI handling,
    and Linux account creation inside the guest.
    See Anaconda's documented live-image limitation:
@@ -72,8 +72,8 @@ copies for each distro and target-drive arrangement.
 
 The source-checkpoint is not a release executable. The Windows build needs
 the correct locked crate versions and the original bundled Mirage executable
-as documented in dist/README.md. The existing CI workflow refers to an old
-package name (adwin-shell), and needs correction before a CI release build.
+as documented in dist/README.md. Development CI now builds the current shell
+and companion packages; the test artifact does not bundle Mirage.
 The isolated Linux companion logic and partition safety tests can be built
 without any external dependencies:
 
