@@ -126,10 +126,33 @@ mod tests {
     #[test]
     fn only_sivix_pages_are_listed() {
         let ids: Vec<&str> = CATEGORIES.iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["updates", "sivix", "widgets", "windows", "files", "dock"]);
+        assert_eq!(ids, ["updates", "sivix", "widgets", "windows", "files", "linux", "dock"]);
         // The one door back to Windows' own Settings.
         let outside = ENTRIES.iter().filter(|e| matches!(e.action, Action::Uri(_))).count();
         assert_eq!(outside, 1);
+    }
+
+    #[test]
+    fn the_linux_page_can_check_switch_and_install() {
+        let cmds: Vec<&str> = entries_of("linux")
+            .into_iter()
+            .filter_map(|i| match ENTRIES[i].action {
+                Action::Run(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert!(cmds.contains(&"dualboot:check"));
+        assert!(cmds.contains(&"dualboot:switch"));
+        assert!(cmds.iter().any(|c| c.starts_with("dualboot:install:")));
+        // Practice mode can be turned on and off, and turning it off is its own entry
+        // rather than a switch that could be flipped by accident.
+        assert!(cmds.contains(&"dualboot:dry-run:on"));
+        assert!(cmds.contains(&"dualboot:dry-run:off"));
+        assert!(cmds.contains(&"dualboot:undo"));
+        // Nothing on this page sets a Windows setting directly.
+        assert!(entries_of("linux")
+            .into_iter()
+            .all(|i| matches!(ENTRIES[i].action, Action::Run(_))));
     }
 
     #[test]

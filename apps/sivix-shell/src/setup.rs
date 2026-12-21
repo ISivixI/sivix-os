@@ -25,7 +25,7 @@ use sivix_theme::motion::{Animated, Curve, Spring};
 use sivix_theme::{Color, Palette, ACCENTS};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    ReleaseCapture, SetCapture, VK_BACK, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -50,7 +50,7 @@ fn cap_x() -> f32 {
 fn cap_y() -> f32 {
     FH - CAP_H - 4.0
 }
-const PAGES: usize = 11;
+const PAGES: usize = 12;
 const BRAND_RED: Color = Color::hex(0xe01b24);
 const FG: Color = Color::WHITE;
 const DIM: Color = Color::rgba8(255, 255, 255, 150);
@@ -106,6 +106,14 @@ enum Hit {
     Fx(DragFx),
     /// A card on the "How much Linux?" page.
     Linux(Linux),
+    /// A drive card on the "Where should Linux go?" page.
+    Drive(usize),
+    /// A size button: least, recommended, most.
+    Size(Sz),
+    /// The shared-folder switch.
+    Shared,
+    /// The size slider (found by position, so it has no hover tint).
+    Slider,
     /// "Restart now" / "Later" when Linux needs a restart.
     Restart,
     Later,
@@ -116,6 +124,13 @@ enum Hit {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ItemKind {
     Hero,
+    DriveHead,
+    DriveCard(usize),
+    DrivePanel,
+    DriveSlider,
+    SizeChip(Sz),
+    SharedRow,
+    NativeHead,
     Title(&'static str, &'static str),
     Feature(usize),
     Label(&'static str),
@@ -192,38 +207,101 @@ struct Choices {
     files: FilesLook,
     /// What is drawn around a window while it is dragged.
     drag: DragFx,
-    /// Linux alongside Windows (WSL2).
+    /// Linux on its own partition, alongside Windows.
     linux: Linux,
+    /// GB for Linux on the drive page; 0 = the distro's recommended size.
+    gb: u32,
+    /// A shared folder both systems can write to.
+    shared: bool,
+    /// Which drive card is selected (0 = the Windows drive).
+    drive: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sz {
+    Least,
+    Rec,
+    Most,
+}
+
+#[derive(Clone, Debug)]
+struct DriveScan {
+    drives: Vec<sivix_dualboot::probe::Drive>,
+}
+
+/// The numbers on the drive page, all in whole GB.
+struct Nums {
+    /// The volume space is taken from, e.g. "D".
+    letter: String,
+    total: u64,
+    used: u64,
+    min: u64,
+    max: u64,
+    shared: u64,
+    fits: bool,
+}
+
+const SHARED_GB: u64 = 32;
+
+fn fmt_gb(b: u64) -> String {
+    if b >= 1_000_000_000_000 {
+        let t = b as f64 / 1e12;
+        if (t - t.round()).abs() < 0.05 {
+            format!("{} TB", t.round() as u64)
+        } else {
+            format!("{t:.1} TB")
+        }
+    } else {
+        format!("{} GB", (b as f64 / 1e9).round() as u64)
+    }
+}
+
+fn fmt_big(b: u64) -> String {
+    if b >= 1_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else {
+        format!("{} MB", b / 1_000_000)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Linux {
     No,
-    Apps,
-    Desktop,
+    Fedora,
+    Bazzite,
 }
 
 impl Linux {
-    const ALL: [Linux; 3] = [Linux::No, Linux::Apps, Linux::Desktop];
+    const ALL: [Linux; 3] = [Linux::No, Linux::Fedora, Linux::Bazzite];
+
+    /// The catalog id this card stands for.
+    fn id(self) -> Option<&'static str> {
+        match self {
+            Linux::No => None,
+            Linux::Fedora => Some("fedora"),
+            Linux::Bazzite => Some("bazzite"),
+        }
+    }
+    fn distro(self) -> Option<&'static sivix_dualboot::Distro> {
+        self.id().and_then(sivix_dualboot::catalog::find)
+    }
     fn title(self) -> &'static str {
         match self {
-            Linux::No => "No Linux",
-            Linux::Apps => "Linux apps",
-            Linux::Desktop => "GNOME desktop",
+            Linux::No => "Windows only",
+            l => l.distro().map(|d| d.name).unwrap_or("Linux"),
         }
     }
     fn blurb(self) -> &'static str {
         match self {
-            Linux::No => "Keep Windows exactly as it is. You can add Linux later.",
-            Linux::Apps => "Ubuntu with a terminal. Linux apps open as normal windows next to your Windows apps.",
-            Linux::Desktop => "A full Linux desktop in one window, opened from a Linux Desktop icon in the app grid.",
+            Linux::No => "Keep Windows exactly as it is. You can add Linux later, from Settings.",
+            Linux::Fedora => "Fedora Workstation with the GNOME desktop. Fresh, polished, close to upstream. Its own space on your drive.",
+            Linux::Bazzite => "Bazzite with the GNOME desktop. Built for gaming and NVIDIA cards, and updates can't half-apply.",
         }
     }
-    fn size(self) -> &'static str {
-        match self {
-            Linux::No => "Nothing to download",
-            Linux::Apps => "About 1 GB",
-            Linux::Desktop => "About 5 GB",
+    fn size(self) -> String {
+        match self.distro() {
+            None => "Nothing to download".to_string(),
+            Some(d) => format!("About {} GB download", (d.download_mib + 512) / 1024),
         }
     }
 }
@@ -245,6 +323,9 @@ struct Shared {
     linux_done: AtomicBool,
     linux: Mutex<(u32, String)>,
     linux_restart: AtomicBool,
+    linux_failed: AtomicBool,
+    /// What the drive page shows; filled in by a background read.
+    scan: Mutex<Option<DriveScan>>,
     speed: Mutex<Option<sivix_debloat::Report>>,
 }
 
@@ -298,7 +379,17 @@ pub struct Setup {
     finish_t: f32,
     /// Last time the Linux progress was redrawn, and whether the restart buttons are up.
     linux_drawn: f64,
+    demo_drawn: f64,
     restart_shown: bool,
+    /// The WSL2 install is running (resumed after a restart): show its progress.
+    wsl_install: bool,
+    /// The Linux download and install started from the last page is running.
+    native_install: bool,
+    drives_started: bool,
+    drive_auto: bool,
+    dragging: bool,
+    /// When the restart happens by itself (a countdown; "Later" cancels it).
+    restart_at: Option<f64>,
     outcome: Option<Outcome>,
     base: Config,
 }
@@ -609,6 +700,9 @@ impl Setup {
                 files: base.files_look,
                 drag: base.drag_fx,
                 linux: Linux::No,
+                gb: 0,
+                shared: true,
+                drive: 0,
             },
             widgets_picking: false,
             overlay: None,
@@ -620,7 +714,14 @@ impl Setup {
             finishing: false,
             finish_t: 0.0,
             linux_drawn: 0.0,
+            demo_drawn: 0.0,
             restart_shown: false,
+            wsl_install: false,
+            native_install: false,
+            drives_started: false,
+            drive_auto: false,
+            dragging: false,
+            restart_at: None,
             outcome: None,
             base: base.clone(),
         };
@@ -839,14 +940,14 @@ impl Setup {
         match self.page {
             0 => "Get Started",
             6 if !self.widgets_picking => "Add widgets",
-            7..=9 => "Continue",
-            10 => "Start Sivix OS",
+            7..=10 => "Continue",
+            11 => "Start Sivix OS",
             _ => "Next",
         }
     }
 
     fn skip_label(&self) -> &'static str {
-        if (6..=9).contains(&self.page) {
+        if (6..=10).contains(&self.page) {
             "Not now"
         } else {
             "Skip"
@@ -1338,8 +1439,8 @@ impl Setup {
                     r,
                     Rect::new(0.0, 36.0, FW, 90.0),
                     ItemKind::Title(
-                        "How much Linux do you want?",
-                        "Linux can run inside Windows with WSL2, so both are open at once. No reboot.",
+                        "Want Linux on this PC?",
+                        "Linux gets its own space on your drive. One click switches between it and Windows, and each is exactly as you left it.",
                     ),
                     0.0,
                     None,
@@ -1349,7 +1450,7 @@ impl Setup {
                 for (i, l) in Linux::ALL.into_iter().enumerate() {
                     items.push(self.item(
                         r,
-                        Rect::new(x0 + i as f32 * (cw + gap), 122.0, cw, 322.0),
+                        Rect::new(x0 + i as f32 * (cw + gap), 116.0, cw, 128.0),
                         ItemKind::LinuxCard(l),
                         0.06 + i as f32 * 0.06,
                         Some(Hit::Linux(l)),
@@ -1357,13 +1458,29 @@ impl Setup {
                 }
                 items.push(self.item(
                     r,
-                    Rect::new(x0, 458.0, FW - 2.0 * x0, 74.0),
+                    Rect::new(x0, 256.0, FW - 2.0 * x0, 288.0),
                     ItemKind::LinuxNote,
                     0.26,
                     None,
                 ));
             }
             10 => {
+                items.push(self.item(r, Rect::new(0.0, 26.0, FW, 70.0), ItemKind::DriveHead, 0.0, None));
+                items.push(self.item(r, Rect::new(40.0, 100.0, 880.0, 104.0), ItemKind::DriveCard(0), 0.05, None));
+                items.push(self.item(r, Rect::new(40.0, 218.0, 880.0, 324.0), ItemKind::DrivePanel, 0.14, None));
+                items.push(self.item(r, Rect::new(230.0, 218.0 + 136.0, 500.0, 24.0), ItemKind::DriveSlider, 0.18, None));
+                for (i, sz) in [Sz::Least, Sz::Rec, Sz::Most].into_iter().enumerate() {
+                    items.push(self.item(
+                        r,
+                        Rect::new(776.0, 218.0 + 104.0 + i as f32 * 30.0, 120.0, 26.0),
+                        ItemKind::SizeChip(sz),
+                        0.2,
+                        Some(Hit::Size(sz)),
+                    ));
+                }
+                items.push(self.item(r, Rect::new(64.0, 218.0 + 196.0, 832.0, 56.0), ItemKind::SharedRow, 0.22, Some(Hit::Shared)));
+            }
+            11 => {
                 items.push(self.item(
                     r,
                     Rect::new(0.0, 56.0, FW, 90.0),
@@ -1382,6 +1499,11 @@ impl Setup {
                     None,
                 ));
             }
+            _ if self.native_install => {
+                items.push(self.item(r, Rect::new(0.0, 30.0, FW, 90.0), ItemKind::NativeHead, 0.0, None));
+                items.push(self.item(r, Rect::new(40.0, 124.0, 880.0, 64.0), ItemKind::LinuxProgress, 0.1, None));
+                items.push(self.item(r, Rect::new(40.0, 206.0, 880.0, 288.0), ItemKind::LinuxNote, 0.16, None));
+            }
             _ => {
                 items.push(self.item(
                     r,
@@ -1397,7 +1519,7 @@ impl Setup {
                     0.15,
                     None,
                 ));
-                if self.choice.linux != Linux::No {
+                if self.wsl_install {
                     items.push(self.item(
                         r,
                         Rect::new(FW / 2.0 - 280.0, 440.0, 560.0, 64.0),
@@ -1626,66 +1748,213 @@ impl Setup {
                 p.text(fx.label(), 44.0, 164.0, r.w - 54.0, 30.0, 16.0, Weight::Bold, Align::Leading, FG);
                 p.text_wrapped(fx.blurb(), 18.0, 204.0, r.w - 36.0, 100.0, 13.0, Weight::Regular, Align::Leading, DIM);
             }
-            ItemKind::LinuxCard(l) => {
-                let sel = choice.linux == l;
-                p.fill_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc.with_alpha(0.14) } else { CARD });
-                p.stroke_rrect(0.0, 0.0, r.w, r.h, 18.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
-                // Picture: what you get.
-                let (px, py, pw, ph) = (14.0, 14.0, r.w - 28.0, 140.0);
-                let win_blue = Color::hex(0x1b5fc0);
-                let lin_bg = Color::hex(0x4a1d4f);
-                p.fill_rrect(px, py, pw, ph, 12.0, match l { Linux::No => win_blue, Linux::Apps => Color::hex(0x2a2a52), Linux::Desktop => lin_bg });
-                let light = Color::hex(0xf3f4f6);
-                let bar = Color::hex(0xd8dbe2);
-                let term = Color::hex(0x1d1a24);
-                let green = Color::hex(0x7ee787);
-                match l {
-                    Linux::No => {
-                        let (wx, wy) = (px + pw / 2.0 - 90.0, py + 26.0);
-                        p.fill_rrect(wx, wy, 180.0, 96.0, 8.0, light);
-                        p.fill_rrect(wx, wy, 180.0, 16.0, 8.0, bar);
-                        for (k, f) in [0.8_f32, 0.55, 0.7].iter().enumerate() {
-                            p.fill_rrect(wx + 12.0, wy + 28.0 + k as f32 * 14.0, 156.0 * f, 7.0, 3.5, Color::hex(0xb8bcc7));
+            ItemKind::DriveHead => {
+                let name = choice.linux.title();
+                p.text(&format!("Where should {name} go?"), 0.0, 0.0, r.w, 42.0, 30.0, Weight::Bold, Align::Center, FG);
+                p.text("Pick a drive and how much of it Linux gets. Your files on it are not touched.", 0.0, 50.0, r.w, 24.0, 15.5, Weight::Regular, Align::Center, DIM);
+            }
+            ItemKind::DriveCard(_) => {
+                // One row with a card per disk. Cards that can take Linux are selectable; the
+                // rest say why not.
+                let scan = self.shared.scan.lock().unwrap().clone();
+                let drives: Vec<sivix_dualboot::probe::Drive> = scan.as_ref().map(|s| s.drives.iter().take(4).cloned().collect()).unwrap_or_default();
+                let more = scan.as_ref().map(|s| s.drives.len().saturating_sub(4)).unwrap_or(0);
+                let n = drives.len().max(1);
+                let cw = ((r.w - 20.0 * (n as f32 - 1.0)) / n as f32).min(430.0);
+                // Cuts a name short with "…" so it never runs into what is beside it.
+                let fit = |t: &str, w: f32, size: f32, weight: Weight| -> String {
+                    let mut out = t.to_string();
+                    while out.chars().count() > 1 && p.measure(&out, size, weight).0 > w {
+                        out.pop();
+                        while out.ends_with(' ') {
+                            out.pop();
+                        }
+                        if p.measure(&format!("{out}…"), size, weight).0 <= w {
+                            return format!("{out}…");
                         }
                     }
-                    Linux::Apps => {
-                        let (wx, wy) = (px + 18.0, py + 20.0);
-                        p.fill_rrect(wx, wy, 140.0, 86.0, 8.0, light);
-                        p.fill_rrect(wx, wy, 140.0, 14.0, 8.0, bar);
-                        let (tx, ty) = (px + pw - 168.0, py + 46.0);
-                        p.fill_rrect(tx, ty, 150.0, 82.0, 8.0, term);
-                        p.fill_rrect(tx, ty, 150.0, 14.0, 8.0, Color::hex(0x2c2833));
-                        p.text("$ python3", tx + 10.0, ty + 22.0, 130.0, 16.0, 11.0, Weight::Medium, Align::Leading, green);
-                        p.text("$ gimp &", tx + 10.0, ty + 40.0, 130.0, 16.0, 11.0, Weight::Medium, Align::Leading, green);
-                    }
-                    Linux::Desktop => {
-                        let (dx, dy, dw, dh) = (px + 20.0, py + 12.0, pw - 40.0, ph - 24.0);
-                        p.fill_rrect(dx, dy, dw, dh, 8.0, Color::hex(0x6a1f45));
-                        p.fill_rrect(dx, dy, dw, 10.0, 4.0, Color::BLACK);
-                        p.fill_rrect(dx + 14.0, dy + 22.0, 90.0, 58.0, 5.0, Color::hex(0x242428));
-                        p.fill_rrect(dx + 78.0, dy + 38.0, 100.0, 58.0, 5.0, light);
-                        p.fill_rrect(dx + dw / 2.0 - 50.0, dy + dh - 14.0, 100.0, 10.0, 5.0, Color::WHITE.with_alpha(0.25));
+                    out
+                };
+                if drives.is_empty() {
+                    p.fill_rrect(0.0, 0.0, cw, r.h, 14.0, CARD);
+                    p.stroke_rrect(0.0, 0.0, cw, r.h, 14.0, CARD_BORDER, 1.0);
+                    let t = if scan.is_some() { "No drives could be read" } else { "Looking at your drives…" };
+                    p.text(t, 16.0, 12.0, cw - 32.0, 24.0, 15.0, Weight::Semibold, Align::Leading, FG.with_alpha(0.8));
+                }
+                for (k, d) in drives.iter().enumerate() {
+                    let ox = k as f32 * (cw + 20.0);
+                    let why = d.why_not();
+                    let offered = why.is_none();
+                    let sel = offered && k == choice.drive;
+                    p.fill_rrect(ox, 0.0, cw, r.h, 14.0, if sel { acc.with_alpha(0.16) } else { CARD });
+                    p.stroke_rrect(ox, 0.0, cw, r.h, 14.0, if sel { acc } else { CARD_BORDER }, if sel { 2.0 } else { 1.0 });
+                    let a = if offered { 1.0 } else { 0.55 };
+                    let name = if d.name.is_empty() { "Disk".to_string() } else { d.name.clone() };
+                    p.text(&fit(&name, cw - 32.0, 15.0, Weight::Semibold), ox + 16.0, 12.0, cw - 32.0, 24.0, 15.0, Weight::Semibold, Align::Leading, FG.with_alpha(a));
+                    let kind = if d.system { "Windows drive".to_string() } else if d.external() { "External".to_string() } else { "Internal".to_string() };
+                    let line = format!("{kind}, {}", d.letters());
+                    p.text(&fit(&line, cw - 100.0, 12.0, Weight::Regular), ox + 16.0, 38.0, cw - 100.0, 18.0, 12.0, Weight::Regular, Align::Leading, DIM);
+                    p.text(&fmt_gb(d.size), ox + cw - 84.0, 38.0, 68.0, 18.0, 12.0, Weight::Medium, Align::Trailing, DIM);
+                    match (d.pick(), &why) {
+                        (Some(v), None) => {
+                            let frac = if v.size > 0 { (v.size - v.free.min(v.size)) as f32 / v.size as f32 } else { 0.0 };
+                            p.fill_rrect(ox + 16.0, 62.0, cw - 32.0, 8.0, 4.0, Color::WHITE.with_alpha(0.12));
+                            p.fill_rrect(ox + 16.0, 62.0, ((cw - 32.0) * frac).max(8.0), 8.0, 4.0, acc);
+                            let t = format!("{} free on {}:", fmt_gb(v.free), v.letter.to_ascii_uppercase());
+                            p.text(&fit(&t, cw - 70.0, 11.5, Weight::Regular), ox + 16.0, 76.0, cw - 70.0, 18.0, 11.5, Weight::Regular, Align::Leading, DIM);
+                            if sel {
+                                p.fill_circle(ox + cw - 26.0, r.h - 24.0, 10.0, acc);
+                                p.icon("object-select", ox + cw - 33.0, r.h - 31.0, 14.0, Color::WHITE);
+                            }
+                        }
+                        (_, Some(w)) => {
+                            p.fill_rrect(ox + 16.0, r.h - 36.0, cw - 32.0, 22.0, 11.0, Color::WHITE.with_alpha(0.10));
+                            p.text(&fit(w, cw - 44.0, 11.5, Weight::Medium), ox + 16.0, r.h - 36.0, cw - 32.0, 22.0, 11.5, Weight::Medium, Align::Center, Color::WHITE.with_alpha(0.7));
+                        }
+                        _ => {}
                     }
                 }
-                // Radio, title, text, size.
-                p.stroke_rrect(18.0, 172.0, 18.0, 18.0, 9.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
+                if more > 0 {
+                    p.text(&format!("+{more} more not shown"), r.w - 200.0, r.h - 16.0, 200.0, 16.0, 11.0, Weight::Regular, Align::Trailing, DIM);
+                }
+            }
+            ItemKind::DrivePanel => {
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 16.0, Color::BLACK.with_alpha(0.28));
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 16.0, CARD_BORDER, 1.0);
+                p.text("HOW THIS DRIVE WILL BE SHARED OUT", 24.0, 14.0, 500.0, 18.0, 11.0, Weight::Semibold, Align::Leading, Color::WHITE.with_alpha(0.5));
+                let name = choice.linux.title();
+                let scan = self.shared.scan.lock().unwrap().clone();
+                let msg = match (&scan, self.nums()) {
+                    (None, _) => Some("Looking at your drives…".to_string()),
+                    (Some(_), None) => Some("None of your drives can take Linux from here. You can add it later from Settings → Linux.".to_string()),
+                    (Some(_), Some(n)) if !n.fits => Some(format!(
+                        "There isn't enough free space on {}: for {name}. It needs at least {} GB, and the drive keeps 20 GB free for itself. Pick another drive above, or free up some space.",
+                        n.letter, n.min
+                    )),
+                    _ => None,
+                };
+                if let Some(m) = msg {
+                    p.text_wrapped(&m, 24.0, 120.0, r.w - 48.0, 100.0, 15.0, Weight::Regular, Align::Center, DIM);
+                } else if let Some(n) = self.nums() {
+                    let gb = self.linux_gb(&n);
+                    let keep = n.total.saturating_sub(n.used + gb + n.shared);
+                    let (bx, by, bw, bh) = (24.0_f32, 40.0_f32, r.w - 48.0, 44.0_f32);
+                    let w_of = |g: u64| bw * g as f32 / n.total.max(1) as f32;
+                    let (wu, ws, wl) = (w_of(n.used), w_of(n.shared), w_of(gb));
+                    let used_c = Color::hex(0x5b5560);
+                    let shared_c = Color::hex(0x2f7be0);
+                    p.fill_rrect(bx, by, bw, bh, 10.0, Color::WHITE.with_alpha(0.12));
+                    p.fill_rrect(bx, by, wu.max(12.0), bh, 10.0, used_c);
+                    p.fill_rect(bx + wu.max(12.0) - 10.0, by, 10.0, bh, used_c);
+                    let lx = bx + bw - wl;
+                    if n.shared > 0 {
+                        p.fill_rect(lx - ws, by, ws, bh, shared_c);
+                    }
+                    p.fill_rrect(lx, by, wl.max(12.0), bh, 10.0, acc);
+                    p.fill_rect(lx, by, 10.0, bh, acc);
+                    p.text(&format!("{}: {} GB", n.letter, n.used), bx + 12.0, by, wu.max(0.0), bh, 12.0, Weight::Semibold, Align::Leading, FG);
+                    if wl > 110.0 {
+                        p.text(&format!("{} {} GB", name.split(' ').next().unwrap_or("Linux"), gb), lx + 12.0, by, wl - 12.0, bh, 13.0, Weight::Bold, Align::Leading, FG);
+                    }
+                    if w_of(keep) > 90.0 {
+                        p.text(&format!("{keep} GB free"), bx + wu + 10.0, by, w_of(keep) - 10.0, bh, 12.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.7));
+                    }
+                    // Legend.
+                    let mut lxp = 24.0;
+                    for (c, t) in [
+                        (used_c, "In use now"),
+                        (Color::WHITE.with_alpha(0.12), "Stays free on the drive"),
+                        (shared_c, "Shared folder"),
+                        (acc, name.split(' ').next().unwrap_or("Linux")),
+                    ] {
+                        p.fill_rrect(lxp, 94.0, 9.0, 9.0, 2.0, c);
+                        let (tw, _) = p.measure(t, 11.5, Weight::Regular);
+                        p.text(t, lxp + 15.0, 90.0, tw + 4.0, 18.0, 11.5, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.6));
+                        lxp += 15.0 + tw + 24.0;
+                    }
+                    // The number the slider sets.
+                    p.text(&format!("Space for {}", name.split(' ').next().unwrap_or("Linux")), 24.0, 116.0, 190.0, 18.0, 12.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.55));
+                    p.text(&format!("{gb} GB"), 24.0, 134.0, 190.0, 44.0, 32.0, Weight::Bold, Align::Leading, FG);
+                    p.text(&format!("{} GB least", n.min), 230.0 - 40.0, 168.0, 200.0, 16.0, 11.5, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.5));
+                    p.text(&format!("{} GB most", n.max), 230.0 + 500.0 - 200.0 - 40.0, 168.0, 200.0, 16.0, 11.5, Weight::Regular, Align::Trailing, Color::WHITE.with_alpha(0.5));
+                    // Summary.
+                    let tail = if n.shared > 0 { format!(", and {} GB is shared.", n.shared) } else { ".".to_string() };
+                    p.text(&format!("{}: keeps {keep} GB free, {} gets {gb} GB{tail}", n.letter, name.split(' ').next().unwrap_or("Linux")), 24.0, 270.0, r.w - 48.0, 22.0, 13.5, Weight::Medium, Align::Leading, Color::WHITE.with_alpha(0.85));
+                    p.text("Nothing changes until you press Start on the last page.", 24.0, 292.0, r.w - 48.0, 20.0, 12.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.5));
+                }
+            }
+            ItemKind::DriveSlider => {
+                if let Some(n) = self.nums().filter(|n| n.fits) {
+                    let gb = self.linux_gb(&n);
+                    let f = if n.max > n.min { (gb - n.min) as f32 / (n.max - n.min) as f32 } else { 1.0 };
+                    let cx = 11.0 + f * (r.w - 22.0);
+                    p.fill_rrect(0.0, r.h / 2.0 - 3.0, r.w, 6.0, 3.0, Color::WHITE.with_alpha(0.16));
+                    p.fill_rrect(0.0, r.h / 2.0 - 3.0, cx.max(6.0), 6.0, 3.0, acc);
+                    p.fill_circle(cx, r.h / 2.0, 11.0, acc);
+                    p.fill_circle(cx, r.h / 2.0, 7.0, Color::WHITE);
+                }
+            }
+            ItemKind::SizeChip(_) if self.nums().filter(|n| n.fits).is_none() => {}
+            ItemKind::SizeChip(sz) => {
+                let (label, rec) = match sz {
+                    Sz::Least => ("Least", false),
+                    Sz::Rec => ("Recommended", true),
+                    Sz::Most => ("Most", false),
+                };
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 13.0, if rec { acc.with_alpha(0.3) } else { Color::WHITE.with_alpha(0.10) });
+                if rec {
+                    p.stroke_rrect(0.0, 0.0, r.w, r.h, 13.0, acc, 1.0);
+                }
+                p.text(label, 0.0, 0.0, r.w, r.h, 12.5, Weight::Medium, Align::Center, FG);
+            }
+            ItemKind::SharedRow => {
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 12.0, CARD);
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 12.0, CARD_BORDER, 1.0);
+                let on = choice.shared;
+                p.fill_rrect(14.0, r.h / 2.0 - 11.0, 38.0, 22.0, 11.0, if on { acc } else { Color::WHITE.with_alpha(0.2) });
+                p.fill_circle(if on { 41.0 } else { 25.0 }, r.h / 2.0, 8.0, Color::WHITE);
+                p.text(&format!("Shared folder, {SHARED_GB} GB"), 66.0, 8.0, r.w - 80.0, 22.0, 14.0, Weight::Semibold, Align::Leading, FG);
+                p.text("The one place both Windows and Linux can read and write. Everything else is read-only from the other side.", 66.0, 30.0, r.w - 80.0, 18.0, 12.0, Weight::Regular, Align::Leading, DIM);
+            }
+            ItemKind::NativeHead => {
+                let busy = !self.shared.linux_done.load(Ordering::Acquire);
+                let failed = self.shared.linux_failed.load(Ordering::Acquire);
+                let name = choice.linux.title();
+                let title = if failed { "Linux couldn't be set up".to_string() } else if busy { format!("Getting {name} ready") } else { "You're all set".to_string() };
+                p.text(&title, 0.0, 0.0, r.w, 48.0, 34.0, Weight::Bold, Align::Center, FG);
+                let sub = if failed {
+                    "Nothing on your drive was changed. You can try again from Settings → Linux."
+                } else if busy {
+                    "Downloading and checking the installer. While you wait, here is how switching will work."
+                } else {
+                    "Sivix OS is starting…"
+                };
+                p.text(sub, 0.0, 54.0, r.w, 24.0, 15.5, Weight::Regular, Align::Center, DIM);
+            }
+            ItemKind::LinuxCard(l) => {
+                let sel = choice.linux == l;
+                p.fill_rrect(0.0, 0.0, r.w, r.h, 16.0, if sel { acc.with_alpha(0.16) } else { CARD });
+                p.stroke_rrect(0.0, 0.0, r.w, r.h, 16.0, if sel { acc } else { CARD_BORDER }, if sel { 2.5 } else { 1.0 });
+                p.stroke_rrect(16.0, 16.0, 18.0, 18.0, 9.0, if sel { acc } else { Color::WHITE.with_alpha(0.35) }, 2.0);
                 if sel {
-                    p.fill_circle(27.0, 181.0, 4.5, acc);
-                    p.fill_circle(r.w - 30.0, 181.0, 12.0, acc);
-                    p.icon("object-select", r.w - 38.0, 173.0, 16.0, Color::WHITE);
+                    p.fill_circle(25.0, 25.0, 4.5, acc);
                 }
-                p.text(l.title(), 46.0, 166.0, r.w - 90.0, 30.0, 18.0, Weight::Bold, Align::Leading, FG);
-                p.text_wrapped(l.blurb(), 18.0, 204.0, r.w - 36.0, 72.0, 13.5, Weight::Regular, Align::Leading, DIM);
-                p.fill_rrect(18.0, r.h - 40.0, 150.0, 26.0, 13.0, Color::WHITE.with_alpha(0.10));
-                p.text(l.size(), 18.0, r.h - 40.0, 150.0, 26.0, 12.5, Weight::Medium, Align::Center, Color::WHITE.with_alpha(0.85));
+                p.text(l.title(), 44.0, 12.0, r.w - 56.0, 26.0, 16.0, Weight::Bold, Align::Leading, FG);
+                p.text_wrapped(l.blurb(), 16.0, 44.0, r.w - 32.0, 52.0, 12.5, Weight::Regular, Align::Leading, DIM);
+                p.fill_rrect(16.0, r.h - 34.0, 170.0, 22.0, 11.0, Color::WHITE.with_alpha(0.10));
+                p.text(&l.size(), 16.0, r.h - 34.0, 170.0, 22.0, 11.5, Weight::Medium, Align::Center, Color::WHITE.with_alpha(0.85));
             }
             ItemKind::LinuxNote => {
-                p.fill_rrect(0.0, 0.0, r.w, r.h, 16.0, CARD);
-                p.fill_circle(34.0, r.h / 2.0, 16.0, acc);
-                p.text("?", 18.0, r.h / 2.0 - 16.0, 32.0, 32.0, 16.0, Weight::Bold, Align::Center, Color::WHITE);
-                p.text_wrapped(
-                    "How it works: WSL2 is a built-in Windows feature that runs Linux in a small virtual machine. It starts in about a second, can use your GPU, and your Windows files stay where they are. Windows asks you to approve the install once.",
-                    66.0, 12.0, r.w - 84.0, r.h - 20.0, 13.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.8));
+                if choice.linux == Linux::No {
+                    p.fill_rrect(0.0, 0.0, r.w, 74.0, 16.0, CARD);
+                    p.fill_circle(34.0, 37.0, 16.0, acc);
+                    p.text("?", 18.0, 21.0, 32.0, 32.0, 16.0, Weight::Bold, Align::Center, Color::WHITE);
+                    p.text_wrapped(
+                        "How it works: Linux is installed on its own partition, not in a virtual machine, so it gets all of your PC's power. Switching hibernates one system and starts the other, and each comes back exactly as you left it. Setup changes nothing on your drive: afterwards you see exactly what will change and confirm it.",
+                        66.0, 12.0, r.w - 84.0, 60.0, 13.0, Weight::Regular, Align::Leading, Color::WHITE.with_alpha(0.8));
+                } else {
+                    draw_linux_demo(p, r.w, r.h, acc, choice.linux);
+                }
             }
             ItemKind::FxNote => {
                 p.text("You can change this any time in Settings, under Windows.", 0.0, 0.0, r.w, r.h, 14.5, Weight::Regular, Align::Center, DIM);
@@ -1728,8 +1997,23 @@ impl Setup {
                     ("power-profile-performance", "Speed and cleanup", speed_row),
                     ("view-grid", "Widgets", widgets_row),
                     ("computer", "Linux", match choice.linux {
-                        Linux::No => "No Linux. You can add it later.".to_string(),
-                        l => format!("{} with WSL2 ({}). Windows asks you to approve it, then a window shows the install.", l.title(), l.size().to_lowercase()),
+                        Linux::No => "Windows only. You can add Linux later in Settings.".to_string(),
+                        l => {
+                            let sized = match self.nums().filter(|n| n.fits) {
+                                Some(n) => {
+                                    let gb = self.linux_gb(&n);
+                                    let sh = if n.shared > 0 { format!(", plus {} GB shared", n.shared) } else { String::new() };
+                                    format!("{gb} GB of drive {}:{sh}", n.letter)
+                                }
+                                None => "its own partition (the drive couldn't be read, so nothing will start)".to_string(),
+                            };
+                            let mode = if self.base.dualboot_dry_run {
+                                "Practice mode is on, so your drive is not changed yet."
+                            } else {
+                                "Windows shrinks and the PC restarts into the installer."
+                            };
+                            format!("{}: {sized}. Start downloads it ({}). {mode}", l.title(), l.size().to_lowercase().replace("about ", "about "))
+                        }
                     }),
                     ("edit-undo", "Undo any time", "Settings → Sivix desktop → Undo changes puts the speed settings back. SivixOS.exe --restore brings back the Windows taskbar and your wallpaper.".into()),
                 ];
@@ -1809,15 +2093,21 @@ impl Setup {
                 p.text(title, 0.0, 0.0, r.w, 56.0, 40.0, Weight::Bold, Align::Center, FG);
                 let busy = choice.speed.is_some() && !self.shared.speed_done.load(Ordering::Acquire);
                 let line = if restart {
-                    "Sivix OS will open the Linux setup again by itself after the restart."
+                    match self.restart_at {
+                        Some(t) => format!(
+                            "Restarting in {} seconds. Linux finishes by itself after you sign in.",
+                            (t - now_seconds()).ceil().max(0.0) as i32
+                        ),
+                        None => "Restarting… Linux finishes by itself after you sign in.".to_string(),
+                    }
                 } else if linux_busy {
-                    "Allow the administrator prompt. You can leave this running; it takes a while."
+                    "Allow the administrator prompt. You can leave this running; it takes a while.".to_string()
                 } else if busy {
-                    "Tidying up Windows… allow the administrator prompt, then give it a minute."
+                    "Tidying up Windows… allow the administrator prompt, then give it a minute.".to_string()
                 } else {
-                    "Sivix OS is starting…"
+                    "Sivix OS is starting…".to_string()
                 };
-                p.text(line, 0.0, 62.0, r.w, 28.0, 16.5, Weight::Regular, Align::Center, DIM);
+                p.text(&line, 0.0, 62.0, r.w, 28.0, 16.5, Weight::Regular, Align::Center, DIM);
             }
         });
         if let Some(hv) = &mut it.hover {
@@ -1829,6 +2119,8 @@ impl Setup {
                 ItemKind::FxCard(DragFx::Off) => r.h / 2.0,
                 ItemKind::FxCard(_) | ItemKind::LinuxCard(_) => 18.0,
                 ItemKind::RestartBtn | ItemKind::LaterBtn => 14.0,
+                ItemKind::SizeChip(_) => 13.0,
+                ItemKind::SharedRow => 12.0,
                 ItemKind::WallpaperTile(None) => r.h / 2.0,
                 ItemKind::WallpaperTile(Some(_)) => 14.0,
                 _ => 16.0,
@@ -1917,6 +2209,13 @@ impl Setup {
                     | ItemKind::LookCard(_)
                     | ItemKind::FxCard(_)
                     | ItemKind::LinuxCard(_)
+                    | ItemKind::LinuxNote
+                    | ItemKind::DriveCard(_)
+                    | ItemKind::DrivePanel
+                    | ItemKind::DriveSlider
+                    | ItemKind::SizeChip(_)
+                    | ItemKind::SharedRow
+                    | ItemKind::NativeHead
                     | ItemKind::DoneText
                     | ItemKind::LinuxProgress
             ) {
@@ -1932,6 +2231,20 @@ impl Setup {
         self.kick();
     }
 
+    /// Repaint just the looping Linux picture.
+    fn redraw_linux_demo(&mut self) {
+        let Some(pos) = self.pages.iter().rposition(|p| !p.leaving) else {
+            return;
+        };
+        let mut page = self.pages.remove(pos);
+        for it in &mut page.items {
+            if it.kind == ItemKind::LinuxNote {
+                self.draw_item(it);
+            }
+        }
+        self.pages.insert(pos, page);
+    }
+
     // --- Actions ----------------------------------------------------------------------
 
     fn go_next(&mut self) {
@@ -1944,7 +2257,11 @@ impl Setup {
             self.choice.widgets.get_or_insert(WidgetStyle::Glass);
             self.show_page(6, 1.0);
         } else if self.page + 1 < PAGES {
-            self.show_page(self.page + 1, 1.0);
+            let mut n = self.page + 1;
+            if n == 10 && self.choice.linux == Linux::No {
+                n = 11; // no drive to choose when there is no Linux
+            }
+            self.show_page(n, 1.0);
         } else {
             self.finish();
         }
@@ -1959,7 +2276,11 @@ impl Setup {
                 // Back from the summary lands on the look you picked, if you did.
                 self.widgets_picking = self.choice.widgets.is_some();
             }
-            self.show_page(self.page - 1, -1.0);
+            let mut n = self.page - 1;
+            if n == 10 && self.choice.linux == Linux::No {
+                n = 9;
+            }
+            self.show_page(n, -1.0);
         }
     }
 
@@ -1984,7 +2305,7 @@ impl Setup {
             }
             7 => self.choice.files = self.base.files_look,
             8 => self.choice.drag = self.base.drag_fx,
-            9 => self.choice.linux = Linux::No,
+            9 | 10 => self.choice.linux = Linux::No,
             _ => {}
         }
         self.go_next();
@@ -2044,9 +2365,24 @@ impl Setup {
             None => self.shared.speed_done.store(true, Ordering::Release),
         }
         cfg.save();
-        if self.choice.linux != Linux::No {
-            self.install_linux(self.choice.linux == Linux::Desktop);
-        } else {
+        // Linux on its own partition: the drive and size were chosen on their page, and
+        // pressing Start begins the download here, with the progress on the next screen. Real
+        // changes to the drive still need practice mode off and an administrator prompt.
+        let mut native_started = false;
+        if let Some(distro) = self.choice.linux.distro() {
+            let mut c = Config::load();
+            c.linux_wsl = false;
+            c.save();
+            match self.nums().filter(|n| n.fits) {
+                Some(n) => {
+                    let gb = self.linux_gb(&n);
+                    self.install_native(distro.id, gb, n.shared, n.letter.clone());
+                    native_started = true;
+                }
+                None => log::line("setup: Linux was chosen but the drive couldn't be read or has too little room; nothing started"),
+            }
+        }
+        if !native_started {
             self.shared.linux_done.store(true, Ordering::Release);
         }
         log::line("setup: finished");
@@ -2097,24 +2433,57 @@ impl Setup {
                     self.redraw_selection();
                 }
             }
-            Hit::Restart => {
-                log::line("setup: restarting to finish Linux");
-                crate::firstrun::start_at_sign_in();
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("shutdown.exe")
-                    .args(["/r", "/t", "0"])
-                    .creation_flags(0x0800_0000)
-                    .spawn();
-            }
+            Hit::Restart => self.restart_now(),
             Hit::Later => {
+                self.restart_at = None;
                 self.shared.linux_done.store(true, Ordering::Release);
                 self.kick();
             }
             Hit::Linux(l) => {
                 if self.choice.linux != l {
                     self.choice.linux = l;
+                    self.choice.gb = 0;
+                    self.drive_auto = false;
+                    if l != Linux::No {
+                        self.start_scan();
+                    }
                     self.redraw_selection();
                 }
+            }
+            Hit::Drive(k) => {
+                let ok = self
+                    .shared
+                    .scan
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|sc| sc.drives.get(k).map(|d| d.why_not().is_none()))
+                    .unwrap_or(false);
+                if ok && self.choice.drive != k {
+                    self.choice.drive = k;
+                    self.choice.gb = 0;
+                    self.drive_auto = true;
+                    self.redraw_selection();
+                }
+            }
+            Hit::Slider => {}
+            Hit::Size(sz) => {
+                if let Some(n) = self.nums() {
+                    self.choice.gb = match sz {
+                        Sz::Least => n.min as u32,
+                        Sz::Rec => 0,
+                        Sz::Most => n.max as u32,
+                    };
+                    self.redraw_selection();
+                }
+            }
+            Hit::Shared => {
+                let had = self.nums().map(|n| self.linux_gb(&n));
+                self.choice.shared = !self.choice.shared;
+                if let Some(g) = had {
+                    self.choice.gb = g as u32;
+                }
+                self.redraw_selection();
             }
             Hit::Fx(f) => {
                 if self.choice.drag != f {
@@ -2267,6 +2636,24 @@ impl Setup {
             }
         }
         let page = self.pages.iter().rev().find(|p| !p.leaving)?;
+        if self.page == 10 && !self.finishing {
+            if let Some(it) = page.items.iter().find(|it| it.kind == ItemKind::DriveCard(0)) {
+                if it.rect.contains(lx, ly) {
+                    let count = self.shared.scan.lock().unwrap().as_ref().map(|sc| sc.drives.len().min(4)).unwrap_or(0).max(1);
+                    let cw = ((it.rect.w - 20.0 * (count as f32 - 1.0)) / count as f32).min(430.0);
+                    let k = ((lx - it.rect.x) / (cw + 20.0)) as usize;
+                    if k < count && (lx - it.rect.x) - k as f32 * (cw + 20.0) <= cw {
+                        return Some(Hit::Drive(k));
+                    }
+                    return None;
+                }
+            }
+            if let Some(it) = page.items.iter().find(|it| it.kind == ItemKind::DriveSlider) {
+                if Rect::new(it.rect.x - 6.0, it.rect.y - 6.0, it.rect.w + 12.0, it.rect.h + 12.0).contains(lx, ly) {
+                    return Some(Hit::Slider);
+                }
+            }
+        }
         // Last drawn = on top (the "What does this change?" buttons sit over their cards).
         page.items
             .iter()
@@ -2344,8 +2731,10 @@ impl Setup {
                 // The wallpaper or the speed step finished: refresh what the Done page says.
                 if self.shared.linux_restart.load(Ordering::Acquire) && !self.restart_shown {
                     self.restart_shown = true;
+                    self.restart_at = Some(now_seconds() + RESTART_COUNTDOWN);
                     self.show_page(PAGES, 0.0);
                 }
+                self.auto_pick_drive();
                 self.redraw_selection();
                 self.kick();
             }
@@ -2357,6 +2746,9 @@ impl Setup {
             }
             WM_MOUSEMOVE => {
                 self.surf.track_leave();
+                if self.dragging {
+                    self.drag_slider(x);
+                }
                 let h = self.hit(x, y);
                 self.set_hover(h);
             }
@@ -2377,8 +2769,19 @@ impl Setup {
             WM_LBUTTONDOWN => {
                 self.pressed = self.hit(x, y);
                 self.press(self.pressed, true);
+                if self.pressed == Some(Hit::Slider) {
+                    self.dragging = true;
+                    unsafe { SetCapture(self.surf.hwnd) };
+                    self.drag_slider(x);
+                }
             }
             WM_LBUTTONUP => {
+                if self.dragging {
+                    self.dragging = false;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 let h = self.hit(x, y);
                 let p = self.pressed.take();
                 self.press(None, false);
@@ -2537,12 +2940,24 @@ impl Setup {
             !gone
         });
 
+        if self.page == 9 && !self.finishing && self.choice.linux != Linux::No {
+            // The "how you switch" picture loops for as long as it is on screen.
+            moving = true;
+            if now - self.demo_drawn > 0.04 {
+                self.demo_drawn = now;
+                self.redraw_linux_demo();
+            }
+        }
         if self.finishing {
             self.finish_t += dt;
             moving = true;
             let all_done = self.shared.applied.load(Ordering::Acquire)
                 && self.shared.speed_done.load(Ordering::Acquire)
                 && self.shared.linux_done.load(Ordering::Acquire);
+            if self.restart_at.is_some_and(|t| now >= t) {
+                self.restart_at = None;
+                self.restart_now();
+            }
             if !self.shared.linux_done.load(Ordering::Acquire) && now - self.linux_drawn > 0.05 {
                 self.linux_drawn = now;
                 self.redraw_selection();
@@ -2833,7 +3248,7 @@ pub fn resume_linux(base: &Config) {
     let Ok(mut s) = Setup::new(base, None) else {
         return;
     };
-    s.choice.linux = if desktop { Linux::Desktop } else { Linux::Apps };
+    s.wsl_install = true;
     s.finishing = true;
     s.outcome = Some(Outcome::Finished(Box::new(base.clone())));
     s.shared.applied.store(true, Ordering::Release);
@@ -2855,7 +3270,20 @@ pub fn resume_linux(base: &Config) {
     SETUP.with(|c| c.borrow_mut().take());
 }
 
+/// Seconds before setup restarts Windows by itself to finish Linux.
+const RESTART_COUNTDOWN: f64 = 15.0;
+
 impl Setup {
+    fn restart_now(&mut self) {
+        log::line("setup: restarting to finish Linux");
+        crate::firstrun::start_at_sign_in();
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("shutdown.exe")
+            .args(["/r", "/t", "0"])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+
     /// Runs the WSL2 + Ubuntu (+ GNOME) install hidden, as administrator (Windows shows
     /// its approval prompt), and feeds its progress to the Done page.
     fn install_linux(&mut self, desktop: bool) {
@@ -2884,6 +3312,8 @@ impl Setup {
             .arg(&script)
             .args(["-Mode", mode, "-Status"])
             .arg(&status)
+            .arg("-Exe")
+            .arg(std::env::current_exe().unwrap_or_default())
             .creation_flags(0x0800_0000)
             .spawn();
         if let Err(e) = started {
@@ -2930,6 +3360,12 @@ impl Setup {
                 if state != "run" {
                     log::line(&format!("setup: Linux install {state}: {msg}"));
                     // Leave the result on screen for a moment.
+                    if state == "done" {
+                        // The Linux inside Windows is now the one the Linux menu drives.
+                        let mut c = Config::load();
+                        c.linux_wsl = true;
+                        c.save();
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(if state == "done" { 2 } else { 7 }));
                     break;
                 }
@@ -2937,5 +3373,354 @@ impl Setup {
             shared.linux_done.store(true, Ordering::Release);
             poke();
         });
+    }
+}
+
+/// `SivixOS.exe --linux-setup [apps|full]`: runs the Linux install (or repairs it) on its
+/// own, with no wizard. Windows shows the administrator prompt once; when it's done the
+/// running shell opens Linux.
+pub fn linux_setup_cli(mode: &str) {
+    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("SivixOS");
+    let _ = std::fs::create_dir_all(&dir);
+    let script = dir.join("linux-setup.ps1");
+    let status = dir.join("linux-status.txt");
+    let _ = std::fs::remove_file(&status);
+    if std::fs::write(&script, include_str!("linux-setup.ps1")).is_err() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let mode = if mode == "apps" { "apps" } else { "full" };
+    let _ = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(&script)
+        .args(["-Mode", mode, "-Status"])
+        .arg(&status)
+        .arg("-Exe")
+        .arg(std::env::current_exe().unwrap_or_default())
+        .creation_flags(0x0800_0000)
+        .spawn();
+    // The script runs elevated in another process: wait for its result.
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let text = std::fs::read_to_string(&status).unwrap_or_default();
+        let state = text.split('|').next().unwrap_or("").trim();
+        if matches!(state, "done" | "error" | "restart") || start.elapsed().as_secs() > 1800 {
+            log::line(&format!("linux-setup: {}", text.trim()));
+            if state == "done" {
+                let mut c = sivix_core::config::Config::load();
+                c.linux_wsl = true;
+                c.save();
+            }
+            break;
+        }
+    }
+}
+
+impl Setup {
+    /// The drive page's numbers for the selected drive, once the drives have been read.
+    fn nums(&self) -> Option<Nums> {
+        let scan = self.shared.scan.lock().unwrap().clone()?;
+        self.nums_for(scan.drives.get(self.choice.drive)?)
+    }
+
+    fn nums_for(&self, d: &sivix_dualboot::probe::Drive) -> Option<Nums> {
+        let distro = self.choice.linux.distro()?;
+        if d.why_not().is_some() {
+            return None;
+        }
+        let v = d.pick()?;
+        let used = v.size.saturating_sub(v.free);
+        // Windows only says how far a volume can shrink to an administrator, and setup isn't
+        // one. This is a cautious guess; the administrator step measures for real and refuses
+        // anything that doesn't fit.
+        let floor = used + used / 10 + 2_000_000_000;
+        let room = sivix_dualboot::space::Room { current: v.size, floor };
+        let avail = room.available() / 1_000_000_000;
+        let shared = if self.choice.shared { SHARED_GB } else { 0 };
+        let min = distro.min_gib as u64;
+        let max_raw = avail.saturating_sub(shared);
+        Some(Nums {
+            letter: v.letter.to_ascii_uppercase(),
+            total: v.size / 1_000_000_000,
+            used: used / 1_000_000_000,
+            min,
+            max: (max_raw / 5 * 5).max(min),
+            shared,
+            fits: max_raw >= min,
+        })
+    }
+
+    /// Once the drives are read, start on the first one that can take Linux if the Windows
+    /// drive can't. Only until the person picks a drive themselves.
+    fn auto_pick_drive(&mut self) {
+        if self.drive_auto {
+            return;
+        }
+        let Some(scan) = self.shared.scan.lock().unwrap().clone() else {
+            return;
+        };
+        self.drive_auto = true;
+        if scan.drives.get(self.choice.drive).and_then(|d| self.nums_for(d)).is_some_and(|n| n.fits) {
+            return;
+        }
+        if let Some(k) = scan.drives.iter().position(|d| self.nums_for(d).is_some_and(|n| n.fits)) {
+            self.choice.drive = k;
+            self.choice.gb = 0;
+            log::line(&format!("setup: the Windows drive is too full for Linux, starting on drive {k}"));
+        }
+    }
+
+    /// What Linux gets: the slider's value, or the recommended size, kept inside the limits.
+    fn linux_gb(&self, n: &Nums) -> u64 {
+        let rec = self.choice.linux.distro().map(|d| d.recommended_gib as u64).unwrap_or(n.min);
+        let v = if self.choice.gb == 0 { rec } else { self.choice.gb as u64 };
+        v.clamp(n.min, n.max)
+    }
+
+    /// Reads the drives in the background, the first time a distro is picked.
+    fn start_scan(&mut self) {
+        if self.drives_started {
+            return;
+        }
+        self.drives_started = true;
+        let shared = self.shared.clone();
+        let hwnd = self.surf.hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("sivix-drives".into()).spawn(move || {
+            let drives = sivix_dualboot::probe::drives();
+            for d in &drives {
+                log::line(&format!(
+                    "setup: disk \"{}\" {} {} {}{}: {}",
+                    d.name,
+                    d.bus,
+                    d.style,
+                    fmt_gb(d.size),
+                    if d.system { " (Windows)" } else { "" },
+                    d.letters()
+                ));
+            }
+            *shared.scan.lock().unwrap() = Some(DriveScan { drives });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETUP_APPLIED, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Mouse x (window pixels) to the slider's value, in steps of 5 GB.
+    fn drag_slider(&mut self, x: i32) {
+        let Some(n) = self.nums().filter(|n| n.fits) else {
+            return;
+        };
+        let Some(page) = self.pages.iter().rev().find(|p| !p.leaving) else {
+            return;
+        };
+        let Some(it) = page.items.iter().find(|it| it.kind == ItemKind::DriveSlider) else {
+            return;
+        };
+        let lx = x as f32 / self.s - self.fx;
+        let f = ((lx - it.rect.x - 11.0) / (it.rect.w - 22.0)).clamp(0.0, 1.0);
+        let span = (n.max - n.min) as f32;
+        let g = n.min + ((f * span / 5.0).round() as u64) * 5;
+        let g = g.clamp(n.min, n.max) as u32;
+        if self.choice.gb != g {
+            self.choice.gb = g;
+            self.redraw_selection();
+        }
+    }
+
+    /// Starts the download and install from the last page. The prompt for administrator
+    /// rights appears later, once the image is fetched and checked.
+    fn install_native(&mut self, id: &'static str, gb: u64, shared_gb: u64, letter: String) {
+        self.native_install = true;
+        self.shared.linux_done.store(false, Ordering::Release);
+        self.shared.linux_failed.store(false, Ordering::Release);
+        *self.shared.linux.lock().unwrap() = (0, "Checking your PC".to_string());
+        let shared = self.shared.clone();
+        let _ = std::thread::Builder::new().name("sivix-install".into()).spawn(move || {
+            let dry = Config::load().dualboot_dry_run;
+            log::line(&format!("setup: starting the {id} install ({gb} GB on {letter}:, {shared_gb} GB shared, practice mode {dry})"));
+            let start = std::time::Instant::now();
+            let progress = |so_far: u64, total: u64| {
+                let pct = if total > 0 { (so_far * 100 / total).min(100) as u32 } else { 0 };
+                let rate = so_far as f64 / start.elapsed().as_secs_f64().max(0.5);
+                let left = if rate > 1.0 && total > so_far { ((total - so_far) as f64 / rate) as u64 } else { 0 };
+                let eta = if left >= 90 { format!("about {} minutes left", left.div_ceil(60)) } else if left > 1 { format!("about {left} seconds left") } else { "almost done".to_string() };
+                let msg = if pct >= 100 {
+                    "Download finished. Checking it now.".to_string()
+                } else {
+                    format!("{} of {}, {} MB/s, {eta}", fmt_big(so_far), fmt_big(total), (rate / 1e6).round() as u64)
+                };
+                *shared.linux.lock().unwrap() = (pct, msg);
+            };
+            let result = sivix_dualboot::install::install(id, gb, shared_gb, dry, &letter, &progress, &|| false);
+            match result {
+                Ok(()) if dry => {
+                    log::line("setup: practice install finished, nothing was changed");
+                    *shared.linux.lock().unwrap() = (100, "Practice run finished. Every step was checked and nothing on your drive was changed.".into());
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                }
+                Ok(()) => {
+                    *shared.linux.lock().unwrap() = (100, "Restarting into the installer…".into());
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                }
+                Err(why) => {
+                    log::line(&format!("setup: the install stopped: {why}"));
+                    shared.linux_failed.store(true, Ordering::Release);
+                    *shared.linux.lock().unwrap() = (0, format!("Stopped: {why}"));
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                }
+            }
+            shared.linux_done.store(true, Ordering::Release);
+        });
+    }
+}
+
+/// The looping "how you switch" picture on the Linux page: Windows desktop, the Linux menu,
+/// the restart, then the Linux desktop with its way back. Drawn fresh each frame from the clock.
+fn draw_linux_demo(p: &Painter, w: f32, h: f32, acc: Color, linux: Linux) {
+    const LOOP: f64 = 14.0;
+    let ph = ((now_seconds() % LOOP) / LOOP) as f32;
+    let white = Color::WHITE;
+    p.fill_rrect(0.0, 0.0, w, h, 16.0, Color::BLACK.with_alpha(0.28));
+    p.stroke_rrect(0.0, 0.0, w, h, 16.0, CARD_BORDER, 1.0);
+    p.text("HOW YOU WILL SWITCH", 22.0, 14.0, 300.0, 18.0, 11.0, Weight::Semibold, Align::Leading, white.with_alpha(0.5));
+
+    let (sx, sy, sw, sh) = (22.0_f32, 40.0_f32, 400.0_f32, 234.0_f32);
+    let scene = if ph < 0.25 { 0 } else if ph < 0.5 { 1 } else if ph < 0.75 { 2 } else { 3 };
+    let (lin_bg, lin_b) = match linux {
+        Linux::Bazzite => (Color::hex(0x2a1747), Color::hex(0x5b2fa0)),
+        _ => (Color::hex(0x294172), Color::hex(0x3c6eb4)),
+    };
+
+    // Windows-side top bar: logo dash, the Linux button, clock, status dots.
+    let bar = |hl: f32| {
+        p.fill_rect(sx, sy + 10.0, sw, 12.0, Color::BLACK);
+        p.fill_rrect(sx, sy, sw, 22.0, 10.0, Color::BLACK);
+        p.fill_rrect(sx + 10.0, sy + 9.0, 18.0, 4.0, 2.0, white);
+        if hl > 0.0 {
+            p.fill_rrect(sx + 32.0, sy + 3.0, 56.0, 16.0, 6.0, white.with_alpha(hl));
+        }
+        p.stroke_rrect(sx + 39.0, sy + 7.5, 9.0, 7.0, 2.0, white, 1.3);
+        p.text("Linux", sx + 52.0, sy + 3.0, 36.0, 16.0, 10.0, Weight::Bold, Align::Leading, white);
+        p.text("Dec 20  6:09 PM", sx, sy + 3.0, sw, 16.0, 10.0, Weight::Bold, Align::Center, white);
+        for i in 0..4 {
+            p.fill_circle(sx + sw - 12.0 - i as f32 * 10.0, sy + 11.0, 2.5, white.with_alpha(0.85));
+        }
+    };
+    let smooth = |a: f32, b: f32, t: f32| {
+        let k = ((t - a) / (b - a)).clamp(0.0, 1.0);
+        k * k * (3.0 - 2.0 * k)
+    };
+
+    match scene {
+        0 | 1 => {
+            p.fill_rrect_vgradient(sx, sy, sw, sh, 10.0, Color::hex(0x4a0d14), Color::hex(0x150608));
+            p.fill_rrect(sx + 26.0, sy + 48.0, 190.0, 120.0, 7.0, white.with_alpha(0.10));
+            p.fill_rrect(sx + 26.0, sy + 48.0, 190.0, 16.0, 7.0, white.with_alpha(0.12));
+            if scene == 0 {
+                p.fill_rrect(sx + 120.0, sy + 110.0, 200.0, 110.0, 7.0, white.with_alpha(0.07));
+                p.fill_rrect(sx + 120.0, sy + 110.0, 200.0, 16.0, 7.0, white.with_alpha(0.09));
+            }
+            let hl = if scene == 1 { 0.22 } else { 0.22 * smooth(0.17, 0.21, ph) };
+            bar(hl);
+            if scene == 1 {
+                p.soft_shadow(sx + 30.0, sy + 26.0, 156.0, 56.0, 9.0, Color::BLACK.with_alpha(0.5), 10.0);
+                p.fill_rrect(sx + 30.0, sy + 26.0, 156.0, 56.0, 9.0, Color::hex(0x1e1618));
+                p.stroke_rrect(sx + 30.0, sy + 26.0, 156.0, 56.0, 9.0, white.with_alpha(0.12), 1.0);
+                p.fill_rrect(sx + 34.0, sy + 30.0, 148.0, 22.0, 6.0, acc);
+                p.text("Switch to Linux", sx + 42.0, sy + 30.0, 138.0, 22.0, 10.0, Weight::Bold, Align::Leading, white);
+                p.text("Restart into Linux", sx + 42.0, sy + 52.0, 138.0, 22.0, 10.0, Weight::Regular, Align::Leading, white.with_alpha(0.75));
+            }
+        }
+        2 => {
+            p.fill_rrect(sx, sy, sw, sh, 10.0, Color::BLACK);
+            p.text("Switching to Linux", sx, sy + 78.0, sw, 24.0, 16.0, Weight::Bold, Align::Center, white);
+            p.text("Windows is saving what you have open", sx, sy + 106.0, sw, 18.0, 11.5, Weight::Regular, Align::Center, white.with_alpha(0.6));
+            let prog = smooth(0.5, 0.72, ph);
+            p.fill_rrect(sx + 100.0, sy + 140.0, 200.0, 5.0, 2.5, white.with_alpha(0.14));
+            if prog > 0.0 {
+                p.fill_rrect(sx + 100.0, sy + 140.0, (200.0 * prog).max(5.0), 5.0, 2.5, acc);
+            }
+            let pulse = 0.35 + 0.5 * smooth(0.55, 0.65, ph) * (1.0 - smooth(0.70, 0.74, ph));
+            p.text("Your PC restarts in a moment", sx, sy + 158.0, sw, 18.0, 10.5, Weight::Regular, Align::Center, white.with_alpha(pulse));
+        }
+        _ => {
+            p.fill_rrect_vgradient(sx, sy, sw, sh, 10.0, lin_bg.mix(white, 0.12), lin_bg.mix(Color::BLACK, 0.45));
+            p.fill_rect(sx, sy + 10.0, sw, 10.0, Color::BLACK);
+            p.fill_rrect(sx, sy, sw, 20.0, 10.0, Color::BLACK);
+            p.text("Activities", sx + 10.0, sy + 2.0, 80.0, 16.0, 10.0, Weight::Regular, Align::Leading, white);
+            p.text("Dec 20  9:46 PM", sx, sy + 2.0, sw, 16.0, 10.0, Weight::Bold, Align::Center, white);
+            p.fill_rrect(sx + 30.0, sy + 52.0, 210.0, 118.0, 8.0, white.with_alpha(0.14));
+            p.fill_rrect(sx + 30.0, sy + 52.0, 210.0, 16.0, 8.0, white.with_alpha(0.16));
+            p.fill_rrect(sx + 46.0, sy + 84.0, 120.0, 8.0, 4.0, lin_b);
+            let (bw, bh) = (116.0, 22.0);
+            p.soft_shadow(sx + sw - 12.0 - bw, sy + sh - 12.0 - bh, bw, bh, 11.0, Color::BLACK.with_alpha(0.45), 8.0);
+            p.fill_rrect(sx + sw - 12.0 - bw, sy + sh - 12.0 - bh, bw, bh, 11.0, acc);
+            p.text("Switch to Windows", sx + sw - 12.0 - bw, sy + sh - 12.0 - bh, bw, bh, 10.0, Weight::Bold, Align::Center, white);
+        }
+    }
+    // A soft dip through the dark between scenes that change the whole picture.
+    for b in [0.5_f32, 0.75, 1.0] {
+        let d = (ph - b).abs().min((ph - b + 1.0).abs()).min((ph - b - 1.0).abs());
+        if d < 0.02 {
+            p.fill_rrect(sx, sy, sw, sh, 10.0, Color::BLACK.with_alpha(0.55 * (1.0 - d / 0.02)));
+        }
+    }
+    p.stroke_rrect(sx, sy, sw, sh, 10.0, white.with_alpha(0.14), 1.0);
+
+    // The pointer.
+    const PATH: [(f32, f32, f32, f32); 13] = [
+        (0.00, 190.0, 150.0, 1.0),
+        (0.08, 190.0, 150.0, 1.0),
+        (0.19, 58.0, 13.0, 1.0),
+        (0.24, 58.0, 13.0, 1.0),
+        (0.28, 72.0, 41.0, 1.0),
+        (0.47, 72.0, 41.0, 1.0),
+        (0.50, 72.0, 41.0, 0.0),
+        (0.74, 180.0, 130.0, 0.0),
+        (0.76, 180.0, 130.0, 1.0),
+        (0.92, 332.0, 201.0, 1.0),
+        (0.97, 332.0, 201.0, 1.0),
+        (0.99, 332.0, 201.0, 0.0),
+        (1.00, 190.0, 150.0, 0.0),
+    ];
+    for k in 0..PATH.len() - 1 {
+        let (a, b) = (PATH[k], PATH[k + 1]);
+        if ph >= a.0 && ph <= b.0 {
+            let t = if b.0 > a.0 { smooth(a.0, b.0, ph) } else { 0.0 };
+            let (cx, cy, al) = (a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t);
+            if al > 0.02 {
+                let (px, py) = (sx + cx, sy + cy);
+                for row in 0..17 {
+                    let wd = (1.0 + row as f32 * 0.6).min(10.0);
+                    p.fill_rect(px - 1.0, py + row as f32 - 1.0, wd + 2.0, 1.0, Color::BLACK.with_alpha(0.55 * al));
+                }
+                for row in 0..15 {
+                    let wd = (1.0 + row as f32 * 0.6).min(10.0);
+                    p.fill_rect(px, py + row as f32, wd, 1.0, white.with_alpha(al));
+                }
+            }
+            break;
+        }
+    }
+
+    // The four steps, the current one lit.
+    let steps = [
+        ("Click Linux in the top bar", "It is always there, top left."),
+        ("Choose Switch to Linux", "Windows saves everything you have open."),
+        ("Your PC restarts", "No menus to pick from."),
+        ("You are in Linux", "To come back, click Switch to Windows. Windows opens exactly as you left it."),
+    ];
+    let cur = ((ph * 4.0) as usize).min(3);
+    let (rx, rw) = (sx + sw + 30.0, w - (sx + sw + 30.0) - 22.0);
+    for (i, (t, s)) in steps.iter().enumerate() {
+        let y = sy + i as f32 * 60.0;
+        let on = i == cur;
+        p.fill_rrect(rx, y, rw, 54.0, 11.0, if on { acc.with_alpha(0.2) } else { white.with_alpha(0.04) });
+        p.stroke_rrect(rx, y, rw, 54.0, 11.0, if on { acc } else { white.with_alpha(0.10) }, 1.0);
+        p.fill_circle(rx + 24.0, y + 27.0, 11.0, acc);
+        p.text(&(i + 1).to_string(), rx + 13.0, y + 16.0, 22.0, 22.0, 12.0, Weight::Bold, Align::Center, white);
+        p.text(t, rx + 46.0, y + 6.0, rw - 56.0, 20.0, 14.0, Weight::Bold, Align::Leading, white);
+        p.text_wrapped(s, rx + 46.0, y + 26.0, rw - 56.0, 26.0, 11.5, Weight::Regular, Align::Leading, white.with_alpha(0.6));
     }
 }

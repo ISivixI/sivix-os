@@ -20,6 +20,15 @@ fn now_secs() -> u64 {
 }
 
 pub fn run() {
+    // One id per sign-in (the watchdog starts once per sign-in and restarts the shell
+    // under it), so the Linux desktop opens on arrival but not after every shell restart.
+    if std::env::var_os(crate::linux::SESSION_ENV).is_none() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        std::env::set_var(crate::linux::SESSION_ENV, now.to_string());
+    }
     if !process::acquire_mutex(WATCHDOG_MUTEX) {
         // Another copy (often an older build) is running. The one just opened takes
         // over: ask the running shell to quit cleanly (its watchdog then exits), wait,
