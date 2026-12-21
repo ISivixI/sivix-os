@@ -499,7 +499,7 @@ pub fn install_cli(args: &[String], for_real: bool) {
         }
     };
     match install::install(&id, linux, shared, dry_run, "C", &progress, &|| false) {
-        Ok(()) if dry_run => println!("\nEvery step up to the copy would work. Nothing was changed."),
+        Ok(()) if dry_run => println!("\nDownload and checksum verified. No partitions or boot settings were changed."),
         Ok(()) => println!("\nThe PC will restart into the installer."),
         Err(why) => println!("\nStopped: {why}"),
     }
@@ -524,7 +524,7 @@ pub fn offer_cli(args: &[String]) {
         dl = (distro.download_mib + 512) / 1024,
         gb = distro.recommended_gib,
         mode = if practice {
-            "Practice mode is on, so every step is checked against your drive and none of them is carried out."
+            "Practice mode is on. The ISO will be downloaded and verified, without modifying partitions or boot settings."
         } else {
             "PRACTICE MODE IS OFF. This really will change your partitions. Back up anything you can't lose first."
         },

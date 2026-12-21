@@ -66,7 +66,7 @@ Use a Gen 2 test VM with only disposable virtual disks; never pass a physical
 host disk through. Start with a Windows snapshot and test using separate VM
 copies for each distro and target-drive arrangement.
 
-- Verify practice mode causes no disk or firmware changes.
+- Verify practice mode downloads and verifies the ISO without requiring a real disk-health check or elevation. It must not change any partitions or firmware.
 - Verify incorrect checksums, oversized images, invalid sizes, and target
   identity mismatches fail before unsafe operations.
 - Install Fedora from setup on the Windows virtual drive, and on a second

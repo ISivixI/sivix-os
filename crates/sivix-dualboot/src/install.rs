@@ -195,8 +195,26 @@ fn answers_for(
     })
 }
 
+/// Practice mode is a download-and-checksum test, not a disk-layout test.
+fn install_flow(
+    practice: bool,
+    check_disk: impl FnOnce() -> Result<(), String>,
+    download: impl FnOnce() -> Result<PathBuf, String>,
+    prepare_disk: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if !practice {
+        check_disk()?;
+    }
+    let iso = download()?;
+    if practice {
+        log::line(&format!("dualboot: practice download verified at {}; no partitioning, elevation or boot changes", iso.display()));
+        return Ok(());
+    }
+    prepare_disk(&iso)
+}
+
 /// The whole install, from the signed-in user's side: check, fetch, then one prompt for the
-/// rest. With `dry_run` the disk steps are only checked, and nothing is copied or started.
+/// rest. Practice mode only downloads and verifies the image; no disk preparation runs.
 pub fn install(
     distro_id: &str,
     linux_gib: u64,
@@ -211,40 +229,76 @@ pub fn install(
     if linux_gib < distro.min_gib as u64 {
         return Err(format!(
             "{} needs at least {} GB",
-            distro.name, distro.min_gib
+            distro.name,
+            distro.min_gib
         ));
     }
-    preflight()?;
-    // Checked before the download as well, so several gigabytes aren't fetched for a plan
-    // that was never going to fit.
-    space::install_space(
-        &format!("{letter}:"),
-        apply::room_of(&letter)?,
-        install_safety::gigabytes(linux_gib)?,
-        install_safety::gigabytes(shared_gib)?,
-    )?;
-
-    let iso = get_image(distro, progress, cancel)?;
-    log::line(&format!("dualboot: installing {} from {}", distro.name, iso.display()));
-
-    let _ = std::fs::remove_file(apply::result_path());
-    match apply::elevate(&format!(
-        "--dualboot-install-admin {distro_id} {linux_gib} {shared_gib} \"{}\" --drive {letter}{}",
-        iso.display(),
-        if dry_run { " --dry-run" } else { "" }
-    )) {
-        apply::Elevation::Done(0) => Ok(()),
-        apply::Elevation::Done(_) => {
-            let said = std::fs::read_to_string(apply::result_path()).unwrap_or_default();
+    let linux_bytes = install_safety::gigabytes(linux_gib)?;
+    let shared_bytes = install_safety::gigabytes(shared_gib)?;
+    install_flow(
+        dry_run,
+        || {
+            preflight()?;
+            space::install_space(&format!("{letter}:"), apply::room_of(&letter)?, linux_bytes, shared_bytes)?;
+            Ok(())
+        },
+        || get_image(distro, progress, cancel),
+        |iso| {
+            log::line(&format!("dualboot: installing {} from {}", distro.name, iso.display()));
             let _ = std::fs::remove_file(apply::result_path());
-            Err(if said.trim().is_empty() {
-                "the install stopped before it finished".into()
-            } else {
-                said.trim().to_string()
-            })
-        }
-        apply::Elevation::Declined => Err("You didn't allow the change, so nothing happened.".into()),
-        apply::Elevation::Failed(why) => Err(why),
+            match apply::elevate(&format!(
+                "--dualboot-install-admin {distro_id} {linux_gib} {shared_gib} \"{}\" --drive {letter}",
+                iso.display()
+            )) {
+                apply::Elevation::Done(0) => Ok(()),
+                apply::Elevation::Done(_) => {
+                    let said = std::fs::read_to_string(apply::result_path()).unwrap_or_default();
+                    let _ = std::fs::remove_file(apply::result_path());
+                    Err(if said.trim().is_empty() {
+                        "the install stopped before it finished".into()
+                    } else {
+                        said.trim().to_string()
+                    })
+                }
+                apply::Elevation::Declined => Err("You didn't allow the change, so nothing happened.".into()),
+                apply::Elevation::Failed(why) => Err(why),
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+mod practice_tests {
+    use super::*;
+
+    #[test]
+    fn practice_downloads_without_disk_preflight_or_elevation() {
+        let result = install_flow(true,
+            || panic!("practice must not require real disk preflight"),
+            || Ok(PathBuf::from("test.iso")),
+            |_| panic!("practice must not prepare disks or elevate"),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn practice_reports_download_failure() {
+        let result = install_flow(true,
+            || panic!("practice must not require real disk preflight"),
+            || Err("checksum mismatch".into()),
+            |_| panic!("practice must not prepare a disk"),
+        );
+        assert_eq!(result, Err("checksum mismatch".into()));
+    }
+
+    #[test]
+    fn real_install_retains_disk_gate() {
+        let result = install_flow(false,
+            || Err("disk health not checked yet".into()),
+            || panic!("real install must pass preflight first"),
+            |_| panic!("real install cannot prepare disk after failed preflight"),
+        );
+        assert_eq!(result, Err("disk health not checked yet".into()));
     }
 }
 

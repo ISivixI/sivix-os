@@ -3568,7 +3568,7 @@ impl Setup {
             match result {
                 Ok(()) if dry => {
                     log::line("setup: practice install finished, nothing was changed");
-                    *shared.linux.lock().unwrap() = (100, "Practice run finished. Every step was checked and nothing on your drive was changed.".into());
+                    *shared.linux.lock().unwrap() = (100, "Download and checksum verified. No partitions or boot settings were changed.".into());
                     std::thread::sleep(std::time::Duration::from_secs(8));
                 }
                 Ok(()) => {
