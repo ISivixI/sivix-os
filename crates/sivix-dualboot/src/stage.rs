@@ -18,6 +18,7 @@ use sivix_core::log;
 use crate::answers::{self, Answers};
 use crate::catalog::Distro;
 use crate::fedora_netinstall;
+use crate::fetch;
 use crate::install_safety;
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -91,6 +92,23 @@ fn inspect_root(root: &str) -> Result<(), String> {
     install_safety::check_image(name, largest, total, crate::space::INSTALLER_BYTES, has_loader)
 }
 
+/// The Linux companion that ships beside SivixOS.exe in the lab build. Fedora's first
+/// boot installs it from the installer partition after checking its SHA-256.
+pub const AGENT_FILE: &str = "sivix-agent";
+
+fn companion() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Couldn't locate SivixOS.exe: {e}"))?;
+    let path = exe.with_file_name(AGENT_FILE);
+    let mut magic = [0u8; 4];
+    std::fs::File::open(&path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .map_err(|_| format!("Keep the {AGENT_FILE} file in the same folder as SivixOS.exe."))?;
+    if magic != *b"\x7fELF" {
+        return Err(format!("{AGENT_FILE} is not a Linux program."));
+    }
+    Ok(path)
+}
+
 /// Test the verified image *before* any volume is resized. A mount is read-only.
 pub fn inspect(distro: &Distro, iso: &Path) -> Result<(), String> {
     let letter = mount(iso)?;
@@ -98,6 +116,7 @@ pub fn inspect(distro: &Distro, iso: &Path) -> Result<(), String> {
         inspect_root(&letter)?;
         if distro.id == "fedora" {
             inspect_fedora(&letter, iso)?;
+            companion()?;
         }
         Ok(())
     })();
@@ -151,11 +170,14 @@ pub fn stage(
             let root_guid = answers.target.strip_prefix("/dev/disk/by-partuuid/").ok_or("No verified Linux partition GUID.")?;
             let esp_guid = answers.esp.strip_prefix("/dev/disk/by-partuuid/").ok_or("No verified EFI partition GUID.")?;
             let iso_name = iso.file_name().and_then(|n| n.to_str()).ok_or("Invalid Fedora ISO filename.")?;
+            let agent = companion()?;
+            let agent_sha256 = fetch::file_hash(&agent)?;
             let settings = fedora_netinstall::FedoraInstall {
                 iso_name, root_guid, esp_guid, staging_guid: &target.guid, root_bytes: linux_bytes,
+                ram_bytes: answers.ram_bytes, agent_sha256: &agent_sha256,
                 locale: &answers.locale, keyboard: &answers.keyboard, timezone: &answers.timezone,
             };
-            Some((config, fedora_netinstall::kickstart(&settings)?))
+            Some((config, fedora_netinstall::kickstart(&settings)?, agent))
         } else {
             None
         };
@@ -163,12 +185,14 @@ pub fn stage(
             "Copy-Item -Path '{letter}:\\*' -Destination '{to}:\\' -Recurse -Force -ErrorAction Stop",
             to = target.letter
         ))?;
-        if let Some((config, kickstart)) = fedora {
+        if let Some((config, kickstart, agent)) = fedora {
             let dest = PathBuf::from(format!("{}:\\", target.letter));
             std::fs::write(dest.join("EFI/BOOT/grub.cfg"), config)
                 .map_err(|e| format!("Couldn't write Fedora's boot configuration: {e}"))?;
             std::fs::write(dest.join("sivix.ks"), kickstart)
                 .map_err(|e| format!("Couldn't write Fedora's Kickstart: {e}"))?;
+            std::fs::copy(&agent, dest.join(AGENT_FILE))
+                .map_err(|e| format!("Couldn't copy the Linux companion: {e}"))?;
         } else if let Some((file, text)) = answers::build(distro, answers) {
             let path = PathBuf::from(format!("{}:\\{file}", target.letter));
             std::fs::write(&path, text)

@@ -42,9 +42,24 @@ pub struct FedoraInstall<'a> {
     pub esp_guid: &'a str,
     pub staging_guid: &'a str,
     pub root_bytes: u64,
+    pub ram_bytes: u64,
+    pub agent_sha256: &'a str,
     pub locale: &'a str,
     pub keyboard: &'a str,
     pub timezone: &'a str,
+}
+
+/// Reserve disk swap for RAM plus a GiB, leaving 25 GB for Fedora.
+pub fn swap_mib(ram_bytes: u64, root_bytes: u64) -> Result<u64, String> {
+    const MIB: u64 = 1_048_576;
+    if ram_bytes == 0 { return Err("Could not measure memory for hibernation".into()); }
+    let mib = ram_bytes.checked_add(MIB - 1).ok_or("RAM size overflow")? / MIB;
+    let mib = mib.checked_add(1024).ok_or("Swap size overflow")?;
+    let required = mib.checked_mul(MIB).and_then(|n| n.checked_add(25_000_000_000)).ok_or("Swap size overflow")?;
+    if root_bytes < required {
+        return Err(format!("Fedora needs at least {} GB including persistent hibernation storage", required.div_ceil(1_000_000_000)));
+    }
+    Ok(mib)
 }
 
 /// A test-candidate Kickstart. The installer resolves and checks the GPT IDs in
@@ -62,6 +77,11 @@ pub fn kickstart(a: &FedoraInstall<'_>) -> Result<String, String> {
     let keyboard = safe_arg(a.keyboard, "keyboard")?;
     let timezone = safe_arg(a.timezone, "time zone")?;
     let bytes = a.root_bytes;
+    let swap_mib = swap_mib(a.ram_bytes, bytes)?;
+    let agent_hash = a.agent_sha256.to_ascii_lowercase();
+    if agent_hash.len() != 64 || !agent_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid Linux companion checksum".into());
+    }
     // Use the project's signed package repositories; root is locked and the
     // user creates an account through the normal graphical setup.
     // Keep the confirmation screen on for the first VM validation.
@@ -102,11 +122,43 @@ printf 'bootloader --boot-drive=%s\n' "$esp_disk" >> /tmp/sivix-storage.ks
 @^workstation-product-environment
 gnome-initial-setup
 efibootmgr
+e2fsprogs
+grubby
+dracut
+polkit
+libnotify
 %end
 %post --erroronfail --log=/root/sivix-post.log
 #!/bin/bash
 set -euo pipefail
-install -d -m 0755 /usr/local/libexec /var/lib/sivix /etc/systemd/system/multi-user.target.wants
+install -d -m 0755 /usr/local/libexec /var/lib/sivix /etc/systemd/system/multi-user.target.wants /etc/systemd/sleep.conf.d /etc/dracut.conf.d /etc/sivix
+# The test installation is a plain, GUID-bound ext4 volume. Reserve
+# persistent swap (Fedora's default zram alone cannot resume).
+umask 077
+[[ ! -e /sivix-hibernate.swap ]]
+dd if=/dev/zero of=/sivix-hibernate.swap bs=1M count={swap_mib} status=none
+chmod 0600 /sivix-hibernate.swap
+mkswap /sivix-hibernate.swap
+pagesize=$(getconf PAGESIZE)
+offset=$(LC_ALL=C filefrag -v -b"$pagesize" /sivix-hibernate.swap | awk '$1 == "0:" {{split($4,a,"."); print a[1]; exit}}')
+[[ "$offset" =~ ^[0-9]+$ && "$offset" != "0" ]]
+rootdev=$(readlink -e /dev/disk/by-partuuid/{root})
+rootuuid=$(blkid -s UUID -o value "$rootdev")
+[[ "$rootuuid" =~ ^[0-9a-fA-F-]+$ ]]
+printf '\n/sivix-hibernate.swap none swap defaults,pri=10 0 0\n' >> /etc/fstab
+# Keep the shared EFI filesystem read-only while Windows is hibernated.
+# A bootloader update requires a deliberate lab maintenance session.
+awk 'BEGIN {{OFS="\t"}} $2 == "/boot/efi" {{if ($4 !~ /(^|,)ro(,|$)/) $4=$4 ",ro"}} {{print}}' /etc/fstab > /etc/fstab.sivix
+cat /etc/fstab.sivix > /etc/fstab
+rm /etc/fstab.sivix
+printf '%s\n' '[Sleep]' 'HibernateMode=' 'HibernateMode=reboot' > /etc/systemd/sleep.conf.d/90-sivix-lab.conf
+printf '%s\n' 'add_dracutmodules+=" resume "' > /etc/dracut.conf.d/90-sivix-resume.conf
+grubby --update-kernel=ALL --remove-args="resume resume_offset" --args="resume=UUID=$rootuuid resume_offset=$offset"
+dracut --regenerate-all --force
+printf '%s\n' '{esp}' > /etc/sivix/install-esp
+printf '%s\n' 'SIVIX-HYPERV-LAB' > /etc/sivix/lab
+chmod 0644 /etc/sivix/install-esp /etc/sivix/lab
+umask 022
 cat > /usr/local/libexec/sivix-firstboot-receipt <<'SIVIX_SCRIPT'
 #!/bin/bash
 set -euo pipefail
@@ -128,6 +180,47 @@ cleanup() {{
 }}
 trap cleanup EXIT
 mount -t vfat -o rw,nodev,nosuid,noexec "$stage" "$mountpoint"
+# Verify the bundled companion before installing it.
+printf '%s  %s\n' '{agent_hash}' "$mountpoint/sivix-agent" | sha256sum -c -
+install -m 0755 "$mountpoint/sivix-agent" /usr/local/libexec/sivix-agent
+cat > /usr/local/bin/sivix-desktop-switch <<'SIVIX_LAUNCH'
+#!/bin/bash
+set -u
+case "$#" in
+  0) args=() ;;
+  1) [[ "$1" == --shutdown ]] || exit 2; args=(--shutdown) ;;
+  *) exit 2 ;;
+esac
+if ! output=$(pkexec /usr/local/libexec/sivix-agent switch windows "${{args[@]}}" 2>&1); then
+    notify-send "Sivix OS" "$output"
+    exit 1
+fi
+SIVIX_LAUNCH
+chmod 0755 /usr/local/bin/sivix-desktop-switch
+install -d -m 0755 /usr/local/share/applications
+cat > /usr/local/share/applications/sivix-switch-windows.desktop <<'SIVIX_DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Switch to Windows
+Comment=Hibernate Fedora and boot Windows
+Exec=/usr/local/bin/sivix-desktop-switch
+Icon=computer
+Terminal=false
+Categories=System;
+SIVIX_DESKTOP
+cat > /usr/local/share/applications/sivix-shutdown-windows.desktop <<'SIVIX_DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Shut down Fedora and switch to Windows
+Comment=Close the Linux session and boot Windows
+Exec=/usr/local/bin/sivix-desktop-switch --shutdown
+Icon=system-shutdown
+Terminal=false
+Categories=System;
+SIVIX_DESKTOP
+if command -v restorecon >/dev/null; then
+    restorecon /usr/local/libexec/sivix-agent /usr/local/bin/sivix-desktop-switch /usr/local/share/applications/sivix-*.desktop
+fi
 printf '%s\n' 'sivix-fedora-firstboot-v1' '{root}' '{esp}' '{staging}' > "$mountpoint/sivix-firstboot.new"
 mv -f "$mountpoint/sivix-firstboot.new" "$mountpoint/sivix-firstboot.txt"
 sync -f "$mountpoint"
@@ -183,7 +276,7 @@ mod tests {
     const STAGE: &str = "33333333-3333-3333-3333-333333333333";
     const ISO: &str = "Fedora-Everything-netinst-x86_64-45-1.6.iso";
     fn input() -> FedoraInstall<'static> {
-        FedoraInstall { iso_name: ISO, root_guid: ROOT, esp_guid: ESP, staging_guid: STAGE, root_bytes: 100_000_000_000, locale: "en_US.UTF-8", keyboard: "us", timezone: "America/New_York" }
+        FedoraInstall { iso_name: ISO, root_guid: ROOT, esp_guid: ESP, staging_guid: STAGE, root_bytes: 100_000_000_000, ram_bytes: 8 * 1024 * 1024 * 1024, agent_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", locale: "en_US.UTF-8", keyboard: "us", timezone: "America/New_York" }
     }
     #[test] fn only_matching_network_media_is_accepted() {
         assert_eq!(release_from_iso(ISO), Ok(45));
@@ -207,6 +300,18 @@ mod tests {
         assert!(ks.contains("sivix-firstboot-receipt.service"));
         assert!(ks.contains("findmnt -n -o SOURCE /"));
         let mut a = input(); a.staging_guid = ROOT;
+        assert!(kickstart(&a).is_err());
+    }
+    #[test] fn persistent_swap_and_agent_are_generated() {
+        let ks = kickstart(&input()).unwrap();
+        assert!(ks.contains("count=9216"));
+        assert!(ks.contains("resume_offset=$offset"));
+        assert!(ks.contains("HibernateMode=reboot"));
+        assert!(ks.contains("sha256sum -c -"));
+        assert!(ks.contains("pkexec /usr/local/libexec/sivix-agent switch windows"));
+        assert!(swap_mib(8 * 1024 * 1024 * 1024, 30_000_000_000).is_err());
+        assert!(swap_mib(0, 100_000_000_000).is_err());
+        let mut a = input(); a.agent_sha256 = "bad";
         assert!(kickstart(&a).is_err());
     }
     #[test] fn duplicate_guid_or_injected_option_is_refused() {
@@ -252,3 +357,4 @@ mod tests {
         }
     }
 }
+

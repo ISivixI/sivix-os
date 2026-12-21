@@ -42,6 +42,11 @@ proof of the host-side attachment type. For Secure Boot, test the supported
 Microsoft UEFI CA template as appropriate for Linux. Do not change firmware
 or security settings on the physical PC for this test.
 
+Keep `sivix-agent` (the static Linux companion) in the same folder as the lab
+`SivixOS.exe`. Setup refuses to touch a partition without it. Fedora's first
+boot installs it with two app-grid launchers, a swap file sized to RAM and the
+reboot hibernation mode. None of this has run on a real guest yet.
+
 Run the lab executable in the guest, pick Fedora, choose the virtual drive
 and partition sizes, and review the Fedora installer's summary before
 proceeding. The Fedora network installer still requires an Internet connection.

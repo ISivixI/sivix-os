@@ -4,6 +4,7 @@ permissions:
   contents: read
 jobs:
   windows:
+    needs: linux-agent
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +36,14 @@ jobs:
         run: cargo test --locked -p sivix-dualboot --features native-vm-lab
       - name: Compile Hyper-V-only Fedora installer lab
         run: cargo build --release --locked -p sivix-shell --features native-vm-lab
+      - name: Put the Linux companion beside the lab build
+        uses: actions/download-artifact@v4
+        with:
+          name: sivix-linux-agent-test
+          path: lab-agent
+      - name: Name the companion
+        shell: pwsh
+        run: Copy-Item lab-agent/sivix target/release/sivix-agent
       - uses: actions/upload-artifact@v4
         with:
           name: sivix-hyperv-fedora-install-lab
@@ -42,11 +51,13 @@ jobs:
             target/release/SivixOS.exe
             target/release/SivixFiles.exe
             target/release/SivixSettings.exe
+            target/release/sivix-agent
   linux-agent:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-unknown-linux-musl }
       - name: Test Linux companion without touching firmware
         run: |
           rustc --edition 2021 --test apps/sivix-linux-agent/src/main.rs -o agent-tests
@@ -60,7 +71,7 @@ jobs:
           rustc --edition 2021 --test crates/sivix-dualboot/src/fedora_netinstall.rs -o fedora-tests
           ./fedora-tests
       - name: Build native Linux companion
-        run: rustc --edition 2021 -C opt-level=2 apps/sivix-linux-agent/src/main.rs -o sivix
+        run: rustc --edition 2021 -C opt-level=2 --target x86_64-unknown-linux-musl apps/sivix-linux-agent/src/main.rs -o sivix
       - uses: actions/upload-artifact@v4
         with:
           name: sivix-linux-agent-test

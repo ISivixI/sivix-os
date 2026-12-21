@@ -16,7 +16,10 @@ pub struct Entry {
 
 impl Entry {
     pub fn is_windows(&self) -> bool {
-        self.path.to_ascii_lowercase().contains(r"file(\efi\microsoft\boot\bootmgfw.efi)")
+        // efibootmgr 17 prints `/File(\EFI\...)`; newer releases can print `/\EFI\...`.
+        let path = self.path.to_ascii_lowercase();
+        path.contains(r"file(\efi\microsoft\boot\bootmgfw.efi)")
+            || path.contains(r"/\efi\microsoft\boot\bootmgfw.efi")
     }
 }
 
@@ -138,6 +141,12 @@ Boot0004* Windows Boot Manager\tFile(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
 Boot0005* Windows Boot Manager\tFile(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
 ";
         assert_eq!(parse(text).windows(), Some(5));
+    }
+
+    #[test]
+    fn newer_efibootmgr_paths_are_recognised() {
+        let text = "BootOrder: 0001\nBoot0001* Windows Boot Manager\tHD(1,GPT,ab-cd,1,2)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+        assert_eq!(parse(text).windows_on_esp(Some("ab-cd")), Some(1));
     }
 
     #[test]

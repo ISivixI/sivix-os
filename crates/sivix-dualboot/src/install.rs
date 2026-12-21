@@ -124,6 +124,10 @@ pub fn run_admin(
             crate::lab::verify_virtual_disks(&letter)?;
         }
     }
+    // Fedora also needs a swap file as large as RAM; refuse before anything is resized.
+    if distro.id == "fedora" {
+        crate::fedora_netinstall::swap_mib(probe::total_ram(), linux_bytes)?;
+    }
     crate::disk::set_target(&letter);
     let (partitions, before_ids) = selected_preflight(&letter, linux_bytes, shared_bytes)?;
 
