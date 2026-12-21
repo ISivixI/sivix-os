@@ -616,6 +616,29 @@ pub fn has_nvidia() -> bool {
     .unwrap_or(false)
 }
 
+/// Elevated, before anything is resized: Windows' small EFI partition has to have room
+/// for Fedora's loader, and must not already hold a Fedora one that would be overwritten.
+pub fn check_windows_esp() -> Result<(), String> {
+    let script = "$l = 'STUVWXYZ'.ToCharArray() | Where-Object { -not (Test-Path ($_ + ':\\')) } | Select-Object -First 1; \
+        $d = [string]$l + ':'; mountvol $d /S; try { $free = [IO.DriveInfo]::new($d + '\\').AvailableFreeSpace; \
+        $old = Test-Path -LiteralPath ($d + '\\EFI\\fedora'); [string]$free + '|' + [string]$old } finally { mountvol $d /D }";
+    let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+        .ok_or("Windows' EFI partition couldn't be checked. Nothing was changed.")?;
+    esp_verdict(&out)
+}
+
+fn esp_verdict(out: &str) -> Result<(), String> {
+    let (free, old) = out.trim().split_once('|').ok_or("Windows' EFI partition couldn't be checked. Nothing was changed.")?;
+    let free: u64 = free.parse().map_err(|_| "Windows' EFI partition couldn't be measured. Nothing was changed.")?;
+    if !old.eq_ignore_ascii_case("False") {
+        return Err("Windows' EFI partition already has an EFI\\fedora folder. Nothing was changed.".into());
+    }
+    if free < 30_000_000 {
+        return Err(format!("Windows' EFI partition only has {} MB free; Fedora needs 30. Nothing was changed.", free / 1_000_000));
+    }
+    Ok(())
+}
+
 /// Total physical memory, which is how big the swap has to be to hibernate into.
 pub fn total_ram() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

@@ -48,6 +48,11 @@ pub fn preflight() -> Result<(), String> {
 const VALIDATED_NATIVE_DISTROS: &[&str] = &[];
 
 fn require_validated_install(distro: &Distro) -> Result<(), String> {
+    // The owner of this PC chose to try Fedora on real hardware before it is validated.
+    // The drive is restricted separately, in `require_real_drive`.
+    if cfg!(feature = "native-real") && distro.id == "fedora" {
+        return Ok(());
+    }
     if VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
         return Ok(());
     }
@@ -55,6 +60,16 @@ fn require_validated_install(distro: &Distro) -> Result<(), String> {
         return crate::lab::verify_guest();
     }
     Err(format!("{} native installation is not validated yet. Turn Practice Mode on to download and verify its ISO. No partitions or boot settings were changed.", distro.name))
+}
+
+/// The one drive the real-hardware build may change.
+pub const REAL_DRIVE: &str = "F";
+
+fn require_real_drive(letter: &str) -> Result<(), String> {
+    if cfg!(feature = "native-real") && letter != REAL_DRIVE {
+        return Err(format!("This build only installs to drive {REAL_DRIVE}:. Nothing was changed on {letter}:."));
+    }
+    Ok(())
 }
 
 /// Validate the *chosen* volume's measured bounds and plan, without touching
@@ -120,12 +135,15 @@ pub fn run_admin(
     let shared_bytes = install_safety::gigabytes(shared_gib)?;
     if !dry_run {
         require_validated_install(distro)?;
-        if !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
+        require_real_drive(&letter)?;
+        if cfg!(feature = "native-real") {
+            probe::check_windows_esp()?;
+        } else if !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
             crate::lab::verify_virtual_disks(&letter)?;
         }
     }
     // Fedora also needs a swap file as large as RAM; refuse before anything is resized.
-    if distro.id == "fedora" {
+    if distro.id == "fedora" && !cfg!(feature = "native-real") {
         crate::fedora_netinstall::swap_mib(probe::total_ram(), linux_bytes)?;
     }
     crate::disk::set_target(&letter);
@@ -165,7 +183,7 @@ pub fn run_admin(
     if partitions != fresh {
         return Err("The selected drive's shrink plan changed. No partitions were modified.".into());
     }
-    if !dry_run && !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
+    if !dry_run && !cfg!(feature = "native-real") && !VALIDATED_NATIVE_DISTROS.contains(&distro.id) {
         crate::lab::verify_virtual_disks(&letter)?;
     }
     run_plan(&format!("install {distro_id}: partitions"), &partitions, dry_run)?;
@@ -294,6 +312,7 @@ pub fn install(
         dry_run,
         || {
             require_validated_install(distro)?;
+            require_real_drive(&letter)?;
             if !probe::is_uefi() {
                 return Err("Windows is not running in UEFI mode".into());
             }
@@ -360,12 +379,18 @@ mod practice_tests {
     #[test]
     fn unvalidated_catalog_distros_remain_blocked_in_normal_build() {
         assert!(VALIDATED_NATIVE_DISTROS.is_empty());
-        if !cfg!(feature = "native-vm-lab") {
+        if !cfg!(any(feature = "native-vm-lab", feature = "native-real")) {
             for distro in crate::catalog::DISTROS {
                 assert!(require_validated_install(distro).is_err());
             }
         }
         assert!(!crate::lab::candidate("bazzite"));
+    }
+
+    #[test]
+    fn real_hardware_build_only_touches_f() {
+        assert!(require_real_drive("F").is_ok());
+        assert_eq!(require_real_drive("C").is_err(), cfg!(feature = "native-real"));
     }
 
     #[test]

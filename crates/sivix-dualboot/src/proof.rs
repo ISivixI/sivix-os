@@ -110,6 +110,9 @@ pub fn verified_entry() -> Result<u16, String> {
 /// full install and hibernation cycle is validated. Recheck at execution.
 #[cfg(windows)]
 pub fn real_switch_entry() -> Result<u16, String> {
+    if cfg!(feature = "native-real") {
+        return verified_entry();
+    }
     if !cfg!(feature = "native-vm-lab") {
         return Err("Native switching has not been validated for physical PCs. No boot or power settings were changed. Use the Hyper-V installer lab first.".into());
     }

@@ -231,7 +231,7 @@ pub fn switch_cli(for_real: bool, hibernate: bool) {
         return;
     }
 
-    if for_real && !cfg!(feature = "native-vm-lab") {
+    if for_real && !cfg!(any(feature = "native-vm-lab", feature = "native-real")) {
         switch_feedback("Native switching is not yet validated for physical PCs. Downloading the installer is not a Linux installation. No boot or power settings were changed.", true);
         return;
     }

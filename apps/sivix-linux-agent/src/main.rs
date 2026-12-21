@@ -154,8 +154,9 @@ fn switch_to_windows(dry_run: bool, shutdown: bool) -> Result<(), String> {
         let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
         let model = std::fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
         let marker = std::fs::read_to_string("/etc/sivix/lab").unwrap_or_default();
-        if vendor.trim() != "Microsoft Corporation" || model.trim() != "Virtual Machine"
-            || marker.trim() != "SIVIX-HYPERV-LAB" || !std::path::Path::new("/sys/firmware/efi").is_dir() {
+        let lab = vendor.trim() == "Microsoft Corporation" && model.trim() == "Virtual Machine"
+            && marker.trim() == "SIVIX-HYPERV-LAB";
+        if !(lab || marker.trim() == "SIVIX-NATIVE") || !std::path::Path::new("/sys/firmware/efi").is_dir() {
             return Err("Real switching is not yet enabled outside a verified Sivix Hyper-V test guest.".into());
         }
         let guid = std::fs::read_to_string("/etc/sivix/install-esp").map_err(|_| "missing installation EFI identity")?;

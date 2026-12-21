@@ -55,6 +55,14 @@ installer fails or makes an unexpected change, restore the guest checkpoint.
 Bazzite and hibernation switching are not validated by booting the Fedora
 installer.
 
+## Physical-PC build (`native-real` feature)
+
+The owner chose on 2026-12-21 to try real hardware without VM acceptance. This
+build installs Fedora to drive F: only, keeps Secure Boot on, sets up no
+hibernation for Fedora (kernel lockdown forbids it), keeps Windows first in the
+boot order and checks Windows' EFI partition for 30 MB free before resizing.
+It is unvalidated. Other builds keep the gates described above and below.
+
 ## Real-install preflight
 
 - Real installation is rejected explicitly before downloads or disk operations until the selected distro passes VM acceptance. Turning practice mode off does not bypass that gate.

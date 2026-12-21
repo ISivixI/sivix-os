@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [features]
 native-vm-lab = ["sivix-dualboot/native-vm-lab"]
+native-real = ["sivix-dualboot/native-real"]
 
 [dependencies]
 sivix-core.workspace = true

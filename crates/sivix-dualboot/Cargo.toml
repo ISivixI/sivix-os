@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 native-vm-lab = []
+# Fedora on a physical PC, drive F: only, Secure Boot left on.
+native-real = []
 
 [dependencies]
 sivix-core.workspace = true

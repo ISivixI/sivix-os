@@ -174,7 +174,7 @@ pub fn stage(
             let agent_sha256 = fetch::file_hash(&agent)?;
             let settings = fedora_netinstall::FedoraInstall {
                 iso_name, root_guid, esp_guid, staging_guid: &target.guid, root_bytes: linux_bytes,
-                ram_bytes: answers.ram_bytes, agent_sha256: &agent_sha256,
+                native: cfg!(feature = "native-real"), ram_bytes: answers.ram_bytes, agent_sha256: &agent_sha256,
                 locale: &answers.locale, keyboard: &answers.keyboard, timezone: &answers.timezone,
             };
             Some((config, fedora_netinstall::kickstart(&settings)?, agent))
