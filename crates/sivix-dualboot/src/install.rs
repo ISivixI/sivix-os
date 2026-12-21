@@ -20,6 +20,7 @@ use crate::apply::{self, run_plan};
 use crate::catalog::{self, Distro};
 use crate::checks::Gate;
 use crate::fetch;
+use crate::install_safety::{self, PartitionIdentity};
 use crate::plan::{Op, Plan, Step};
 use crate::probe;
 use crate::space;
@@ -63,8 +64,25 @@ pub fn run_admin(
     letter: &str,
 ) -> Result<(), String> {
     let distro = catalog::find(distro_id).ok_or("no distro by that name")?;
-    crate::disk::set_target(letter);
-    let letter = crate::disk::target();
+    // Never trust raw helper arguments to disable practice mode or select a drive.
+    let dry_run = dry_run || sivix_core::config::Config::load().dualboot_dry_run;
+    let letter = install_safety::normalize_drive(letter)?;
+    if linux_gib < distro.min_gib as u64 {
+        return Err(format!("{} needs at least {} GB", distro.name, distro.min_gib));
+    }
+    let linux_bytes = install_safety::gigabytes(linux_gib)?;
+    let shared_bytes = install_safety::gigabytes(shared_gib)?;
+    if !dry_run {
+        // These catalog entries currently use live installer media. Anaconda
+        // does not support unattended Kickstart installs from Fedora Live,
+        // and Bazzite's automated storage/install path has not been implemented.
+        // Do not begin irreversible partition changes until each has a verified
+        // native installer route.
+        if distro.id == "fedora" || distro.id == "bazzite" {
+            return Err(format!("{} automatic installation is not yet validated. Practice mode is still required; no drive or firmware changes were made.", distro.name));
+        }
+    }
+    crate::disk::set_target(&letter);
     preflight()?;
 
     // The path came across the prompt, so the file is checked again on this side.
@@ -74,13 +92,31 @@ pub fn run_admin(
     if got != expect {
         return Err("the image doesn't match the checksum the mirror published".into());
     }
+    // Do not shrink a volume and only then discover the ISO cannot be staged.
+    stage::inspect(iso)?;
+
+    let before = probe::disk_of_letter(&letter).ok_or("The selected disk couldn't be read.")?;
+    let before_ids = identities(&before)?;
+    if !dry_run {
+        // A protected or unknown volume is not a safe automated resize target.
+        for volume in ["C".to_string(), letter.clone()] {
+            match probe::bitlocker_on(&format!("{volume}:")) {
+                Some(false) => {}
+                Some(true) => return Err(format!("BitLocker protects {volume}:. Automatic partitioning is not allowed.")),
+                None => return Err(format!("BitLocker status for {volume}: is unknown. Nothing was changed.")),
+            }
+        }
+        if crate::disk::volume_letter_by_label("SIVIXINST").is_ok() {
+            return Err("A previous Sivix installer partition is still present. Inspect it before starting another install.".into());
+        }
+    }
 
     let room = apply::room_of(&letter)?;
     let partitions = space::install_space(
         &format!("{letter}:"),
         room,
-        linux_gib * 1_000_000_000,
-        shared_gib * 1_000_000_000,
+        linux_bytes,
+        shared_bytes,
     )?;
     run_plan(&format!("install {distro_id}: partitions"), &partitions, dry_run)?;
 
@@ -92,9 +128,15 @@ pub fn run_admin(
     // The installer partition is the FAT32 one Sivix just labelled.
     let disk = probe::disk_of_letter(&letter).ok_or("this PC's disk couldn't be read")?;
     let windows = probe::system_disk().ok_or("this PC's Windows disk couldn't be read")?;
-    let installer = find_installer(&disk)?;
-    let answers = answers_for(&disk, &windows, distro, &installer)?;
-    let loader = stage::stage(distro, iso, &installer.target, &answers)?;
+    let after_ids = identities(&disk)?;
+    let installer_letter = crate::disk::volume_letter_by_label("SIVIXINST")?;
+    let (root, installer) = install_safety::identify_new(
+        &before_ids, &after_ids, &letter, linux_bytes, shared_bytes,
+        space::INSTALLER_BYTES, &installer_letter,
+    )?;
+    let target = Target { letter: installer_letter, guid: installer.guid.clone() };
+    let answers = answers_for(&windows, &root.guid)?;
+    let loader = stage::stage(distro, iso, &target, &answers)?;
     debug_assert_eq!(loader, LOADER);
 
     let boot = Plan {
@@ -102,7 +144,7 @@ pub fn run_admin(
             Step {
                 op: Op::CreateBootEntry {
                     description: "Sivix installer".into(),
-                    partition_guid: installer.target.guid.clone(),
+                    partition_guid: target.guid.clone(),
                     loader,
                 },
                 reason: "The firmware needs an entry to start the installer from.".into(),
@@ -120,63 +162,21 @@ pub fn run_admin(
     run_plan(&format!("install {distro_id}: start"), &boot, false)
 }
 
-struct Installer {
-    target: Target,
-    number: u32,
-}
-
-fn find_installer(disk: &probe::Disk) -> Result<Installer, String> {
-    // Created last, so it is the partition furthest along the disk with a GPT id and no
-    // drive letter of Windows' own making. Matched by its label to be sure.
-    let letter = crate::disk::volume_letter_by_label("SIVIXINST")?;
-    let part = disk
-        .partitions
-        .iter()
-        .filter(|p| p.letter.as_deref() == Some(letter.as_str()))
-        .max_by_key(|p| p.offset)
-        .ok_or("the installer partition wasn't found after it was created")?;
-    Ok(Installer {
-        number: part.number,
-        target: Target {
-            letter,
-            guid: part
-                .guid
-                .clone()
-                .ok_or("the installer partition has no GPT id")?,
-        },
-    })
-}
-
-/// How the installer should name a partition. The GPT id is the same wherever Linux numbers
-/// the disk, so the install doesn't depend on guessing `nvme0n1` from `nvme1n1`.
-fn linux_name(disk: &probe::Disk, p: &probe::Partition) -> String {
-    match &p.guid {
-        Some(g) => format!("/dev/disk/by-partuuid/{}", g.to_ascii_lowercase()),
-        None => space::linux_device(&disk.bus, p.number),
-    }
+fn identities(disk: &probe::Disk) -> Result<Vec<PartitionIdentity>, String> {
+    disk.partitions.iter().map(|p| {
+        Ok(PartitionIdentity {
+            guid: p.guid.clone().ok_or("A partition has no GPT GUID.")?,
+            size: p.size,
+            offset: p.offset,
+            letter: p.letter.clone(),
+        })
+    }).collect()
 }
 
 fn answers_for(
-    disk: &probe::Disk,
     windows: &probe::Disk,
-    _distro: &Distro,
-    installer: &Installer,
+    linux_guid: &str,
 ) -> Result<Answers, String> {
-    // Linux goes on the unformatted partition Sivix made. The three new partitions come out of
-    // the same gap in order (shared, Linux, installer), so it is the one just before the
-    // installer on the disk. Chosen by position, not by size, so an old hidden partition on a
-    // data disk can't be mistaken for it.
-    let mut by_offset: Vec<&probe::Partition> = disk.partitions.iter().collect();
-    by_offset.sort_by_key(|p| p.offset);
-    let at = by_offset
-        .iter()
-        .position(|p| p.number == installer.number)
-        .ok_or("the installer partition wasn't found")?;
-    let linux = at
-        .checked_sub(1)
-        .and_then(|i| by_offset.get(i).copied())
-        .filter(|p| p.letter.is_none())
-        .ok_or("the partition Linux was to be installed on wasn't found")?;
     // The boot loader goes on Windows' own EFI partition, which can be on another disk.
     let esp = windows
         .partitions
@@ -185,8 +185,8 @@ fn answers_for(
         .ok_or("this PC has no EFI system partition")?;
     let (locale, keyboard, timezone) = probe::region();
     Ok(Answers {
-        target: linux_name(disk, linux),
-        esp: linux_name(windows, esp),
+        target: format!("/dev/disk/by-partuuid/{}", linux_guid.to_ascii_lowercase()),
+        esp: format!("/dev/disk/by-partuuid/{}", esp.guid.as_ref().ok_or("The EFI partition has no GPT GUID.")?.to_ascii_lowercase()),
         hostname: "sivix".into(),
         locale,
         keyboard,
@@ -208,10 +208,7 @@ pub fn install(
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let distro = catalog::find(distro_id).ok_or("no distro by that name")?;
-    let letter = letter.trim().trim_end_matches(':').to_ascii_uppercase();
-    if letter.len() != 1 || !letter.chars().all(|c| c.is_ascii_alphabetic()) {
-        return Err("that isn't a drive letter".into());
-    }
+    let letter = install_safety::normalize_drive(letter)?;
     if linux_gib < distro.min_gib as u64 {
         return Err(format!(
             "{} needs at least {} GB",
@@ -224,13 +221,14 @@ pub fn install(
     space::install_space(
         &format!("{letter}:"),
         apply::room_of(&letter)?,
-        linux_gib * 1_000_000_000,
-        shared_gib * 1_000_000_000,
+        install_safety::gigabytes(linux_gib)?,
+        install_safety::gigabytes(shared_gib)?,
     )?;
 
     let iso = get_image(distro, progress, cancel)?;
     log::line(&format!("dualboot: installing {} from {}", distro.name, iso.display()));
 
+    let _ = std::fs::remove_file(apply::result_path());
     match apply::elevate(&format!(
         "--dualboot-install-admin {distro_id} {linux_gib} {shared_gib} \"{}\" --drive {letter}{}",
         iso.display(),
@@ -272,3 +270,4 @@ pub fn run_install_admin(
         }
     }
 }
+

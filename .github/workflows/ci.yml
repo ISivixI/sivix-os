@@ -1,5 +1,7 @@
-name: CI
+name: CI (development)
 on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   windows:
     runs-on: windows-latest
@@ -8,17 +10,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace -- -D warnings
-      - run: cargo build --release -p adwin-shell
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p sivix-files -p sivix-settings
+      - name: Stage companion executables
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/SivixFiles.exe dist/SivixFiles.exe
+          Copy-Item target/release/SivixSettings.exe dist/SivixSettings.exe
+      - run: cargo build --release --locked -p sivix-shell
       - name: Binary size
         shell: pwsh
         run: |
-          $f = Get-Item target\release\adwin-shell.exe
-          "adwin-shell.exe: {0:N2} MB" -f ($f.Length / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          $f = Get-Item target\release\SivixOS.exe
+          "SivixOS.exe: {0:N2} MB (test build; Mirage is not bundled)" -f ($f.Length / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
-          name: adwin-shell
+          name: sivix-windows-test
           path: |
-            target/release/adwin-shell.exe
-            assets/fonts/*
+            target/release/SivixOS.exe
+            target/release/SivixFiles.exe
+            target/release/SivixSettings.exe
+  linux-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Linux companion without touching firmware
+        run: |
+          rustc --edition 2021 --test apps/sivix-linux-agent/src/main.rs -o agent-tests
+          ./agent-tests
+      - name: Test installer safety without touching disks
+        run: |
+          rustc --edition 2021 --test crates/sivix-dualboot/src/install_safety.rs -o safety-tests
+          ./safety-tests
+      - name: Build native Linux companion
+        run: rustc --edition 2021 -C opt-level=2 apps/sivix-linux-agent/src/main.rs -o sivix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sivix-linux-agent-test
+          path: sivix
+

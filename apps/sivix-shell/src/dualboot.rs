@@ -156,7 +156,10 @@ pub fn check_cli() {
     }
     // The shell can't read the firmware itself, so what was found here is remembered for
     // the Linux menu's status dot.
-    let installed = text.contains("linux-entry") && text.contains("is bootable");
+    let installed = probe::is_uefi() && probe::enable_firmware_privilege() && {
+        let (entries, order, _) = probe::boot_entries();
+        boot::pick(&entries, &order, Os::Linux).is_some()
+    };
     let mut cfg = sivix_core::config::Config::load();
     if cfg.linux_installed != installed {
         cfg.linux_installed = installed;
@@ -192,49 +195,74 @@ pub fn switch_plan(hibernate_wanted: bool) -> Result<(Plan, u16), String> {
     let state = State {
         hibernate_on: probe::hibernate_on(),
         fast_startup_on: probe::fast_startup_on(),
-        bitlocker: probe::bitlocker_on("C:").unwrap_or(false).then(|| "C:".to_string()),
+        bitlocker: probe::bitlocker_on("C:")
+            .ok_or("BitLocker protection could not be determined. No boot changes were made.")?
+            .then(|| "C:".to_string()),
     };
-    let hibernate = hibernate_wanted && probe::hibernate_available();
-    Ok((plan::switch_to_linux(entry, &state, hibernate), entry))
+    if hibernate_wanted && !probe::hibernate_available() {
+        return Err("Windows reports that hibernation is unavailable. Enable hibernation or use Restart into Linux after saving your work.".into());
+    }
+    Ok((plan::switch_to_linux(entry, &state, hibernate_wanted), entry))
 }
 
-/// Hands the machine over. With `dry_run` the whole path runs and writes to the log, but
-/// the firmware and Windows are left alone.
-pub fn switch_to_linux(dry_run: bool, hibernate: bool) -> Result<(), String> {
-    let (plan, entry) = switch_plan(hibernate)?;
-    sivix_core::log::line(&format!(
-        "dualboot: switching to {} ({} step{}{})",
-        boot::var_name(entry),
-        plan.steps.len(),
-        if plan.steps.len() == 1 { "" } else { "s" },
-        if dry_run { ", dry run" } else { "" }
-    ));
-    apply::run_elevated("switch-to-linux", &plan, dry_run)
+/// Show failures in the GUI build as well as logging them for diagnosis.
+fn switch_feedback(message: &str, interactive: bool) {
+    sivix_core::log::line(&format!("dualboot: {message}"));
+    println!("{message}");
+    if interactive {
+        sivix_platform::sys::message("Switch to Linux", message);
+    }
 }
 
-/// `--dualboot-switch`: the switch, from the command line, for testing it before the menu
-/// row exists. Honours the dry-run setting unless `--for-real` is given.
+/// An interactive switch must never silently behave like a practice run.
+/// Keep command-line dry runs available for explicit diagnostics.
+fn practice_blocks_switch(for_real: bool, practice: bool) -> bool {
+    for_real && practice
+}
+
+/// `--dualboot-switch`: a diagnostic dry run by default. The desktop requests
+/// `--for-real`, but practice mode still takes precedence.
 pub fn switch_cli(for_real: bool, hibernate: bool) {
+    let cfg = sivix_core::config::Config::load();
+    if practice_blocks_switch(for_real, cfg.dualboot_dry_run) {
+        switch_feedback(
+            "Practice mode is on. Linux will not be started and your PC has not been changed. A real Linux installation and a validated boot setup are required before switching.",
+            true,
+        );
+        return;
+    }
+
     if probe::is_uefi() && !probe::enable_firmware_privilege() {
+        if std::env::args().any(|arg| arg == "--switch-elevated") {
+            switch_feedback("Windows did not grant the firmware privilege. Nothing was changed.", for_real);
+            return;
+        }
         let arg = match (for_real, hibernate) {
             (true, true) => "--dualboot-switch --for-real",
             (true, false) => "--dualboot-switch --for-real --restart",
             (false, true) => "--dualboot-switch",
             (false, false) => "--dualboot-switch --restart",
         };
-        match sivix_dualboot::apply::relaunch_elevated(arg) {
+        // The elevated copy will rebuild the plan and report its own outcome.
+        match sivix_dualboot::apply::relaunch_elevated(&format!("{arg} --switch-elevated")) {
             Ok(()) => return,
             Err(why) => {
-                println!("{why}");
+                switch_feedback(&why, for_real);
                 return;
             }
         }
     }
+
     let dry_run = !for_real || sivix_core::config::Config::load().dualboot_dry_run;
-    let (plan, _) = match switch_plan(hibernate) {
+    if practice_blocks_switch(for_real, dry_run) {
+        switch_feedback("Practice mode is on. Nothing was changed.", true);
+        return;
+    }
+
+    let (plan, entry) = match switch_plan(hibernate) {
         Ok(p) => p,
         Err(why) => {
-            println!("Can't switch: {why}");
+            switch_feedback(&format!("Can't switch: {why}"), for_real);
             return;
         }
     };
@@ -243,16 +271,48 @@ pub fn switch_cli(for_real: bool, hibernate: bool) {
         if dry_run {
             "Dry run — nothing below will actually happen."
         } else {
-            "This will hibernate Windows and start Linux."
+            "Switching to Linux."
         }
     );
     for (i, step) in plan.steps.iter().enumerate() {
         println!("  {}. {}\n     {}", i + 1, step.op.describe(), step.reason);
     }
-    match switch_to_linux(dry_run, hibernate) {
-        Ok(()) if dry_run => println!("\nDry run finished. Nothing was changed."),
-        Ok(()) => println!("\nDone."),
-        Err(why) => println!("\nStopped: {why}"),
+    sivix_core::log::line(&format!(
+        "dualboot: switching to {} ({} steps{})",
+        boot::var_name(entry),
+        plan.steps.len(),
+        if dry_run { ", dry run" } else { "" }
+    ));
+
+    // Firmware privilege was checked above. There is no need for a second
+    // elevated copy or a user-writable plan file.
+    let result = if dry_run {
+        // Preserve the journal of the last real operation for Undo.
+        apply::Runner::new("switch-to-linux (practice)", true).run(&plan)
+    } else {
+        apply::run_plan("switch-to-linux", &plan, false)
+    };
+    match result {
+        Ok(()) if dry_run => switch_feedback("Dry run finished. Nothing was changed.", false),
+        Ok(()) => sivix_core::log::line("dualboot: switch request completed"),
+        Err(why) => switch_feedback(&format!("Stopped: {why}"), for_real),
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::practice_blocks_switch;
+
+    #[test]
+    fn desktop_switch_cannot_bypass_practice_mode() {
+        assert!(practice_blocks_switch(true, true));
+        assert!(!practice_blocks_switch(true, false));
+    }
+
+    #[test]
+    fn explicit_diagnostics_remain_available() {
+        assert!(!practice_blocks_switch(false, true));
+        assert!(!practice_blocks_switch(false, false));
     }
 }
 

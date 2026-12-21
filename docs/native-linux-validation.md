@@ -1,0 +1,83 @@
+# Sivix native Linux: validation checkpoint
+
+The final feature is native dual boot, not WSL or a production virtual machine.
+The selected OS owns the CPU, GPU, RAM, and devices. The other OS is on disk in
+a hibernated state. A disposable Gen 2 VM is only the first test environment.
+
+## Current changes (development only)
+
+- The desktop switch stops visibly if practice mode is on rather than giving
+  an apparently successful UAC prompt.
+- Setup no longer describes a completed simulation as Linux being installed.
+- Installer preparation validates the ISO's EFI loader, file sizes, and
+  capacity before a partition resize. Selected drive letters and sizes are
+  validated on both sides of the elevation boundary.
+- Root and staging partitions are identified by newly observed GPT GUIDs
+  inside the released region, not by proximity, generic names, or drive order.
+- Firmware-entry creation uses the selected disk and does not replace the
+  permanent boot order. Switch failure attempts to restore the prior target.
+- The Linux agent defaults to hibernation. If it is unavailable, the switch
+  stops before BootNext is set. A deliberate --shutdown action performs a
+  clean Linux restart into Windows; it does not preserve the Linux session.
+- The existing Fedora and Bazzite automatic-install routes are blocked from
+  real partition changes until supported, validated installers are in place.
+
+## Required implementation before release
+
+1. Fedora: replace the unsupported live-image Kickstart approach with a
+   compatible network/standard installer. Verify the Workstation package
+   selection, correct loader boot arguments, GPT target matching, EFI handling,
+   and Linux account creation inside the guest.
+   See Anaconda's documented live-image limitation:
+   https://anaconda-installer.readthedocs.io/en/latest/user-guide/troubleshooting/common-bugs.html
+2. Bazzite: choose a supported image deployment and exact partition scheme,
+   including Btrfs, boot and EFI requirements. Its existing ImageDeploy entry
+   does not supply an unattended installation configuration.
+   https://docs.bazzite.gg/General/Installation_Guide/manual_partitioning/
+3. Integrate the companion on Linux, including controlled privileges for
+   BootNext, install verification, and the GNOME top-bar menu. Proposed action
+   design: **Switch to Windows** (preserves Linux), **Shut down Linux and switch
+   to Windows** (confirm closing programs). Obtain design approval separately.
+4. Verify hibernation and resume with swap, Secure Boot/kernel lockdown, and GPU
+   drivers. Windows S4 normally powers down; firmware/wake support is necessary
+   for automatic power-on. The Linux reboot hibernation mode must be tested
+   before making the no-power-button promise. BootNext alone is not proof of a
+   seamless switch or of an installed OS.
+   https://learn.microsoft.com/windows/win32/power/system-power-states
+5. Unmount/flush any read-write shared volumes before either OS hibernates;
+   do not permit the other side to write a filesystem frozen by hibernation.
+   Verify safe cleanup and rollback for failed/partial installs.
+
+## Acceptance tests
+
+Use a Gen 2 test VM with only disposable virtual disks; never pass a physical
+host disk through. Start with a Windows snapshot and test using separate VM
+copies for each distro and target-drive arrangement.
+
+- Verify practice mode causes no disk or firmware changes.
+- Verify incorrect checksums, oversized images, invalid sizes, and target
+  identity mismatches fail before unsafe operations.
+- Install Fedora from setup on the Windows virtual drive, and on a second
+  virtual drive. Check original partitions, user files and boot defaults.
+- Repeat for Bazzite with its actual supported installer.
+- Verify Windows -> Linux -> Windows twice. Open apps and unsaved test state
+  remain present on the resumed sides; verify the default action is hibernate.
+- Verify explicit Linux shutdown closes its session, asks first, and starts
+  Windows; no hibernation failure silently turns into a reboot.
+- Verify both directions with Secure Boot and relevant firmware settings.
+- Test real hardware only after VM acceptance and separate approval. Do not
+  turn off practice mode for a production build until then.
+
+## Build
+
+The source-checkpoint is not a release executable. The Windows build needs
+the correct locked crate versions and the original bundled Mirage executable
+as documented in dist/README.md. The existing CI workflow refers to an old
+package name (adwin-shell), and needs correction before a CI release build.
+The isolated Linux companion logic and partition safety tests can be built
+without any external dependencies:
+
+    rustc --edition 2021 --test apps/sivix-linux-agent/src/main.rs -o agent-tests
+    rustc --edition 2021 --test crates/sivix-dualboot/src/install_safety.rs -o safety-tests
+
+Run only the resulting test harnesses (not the actual boot helper) on the host.

@@ -88,6 +88,11 @@ pub const INSTALLER_BYTES: u64 = 12_000_000_000;
 /// temporary FAT32 partition the installer itself runs from. The installer partition is
 /// created last so it is the one at the end of the disk, which is the one removed again.
 pub fn install_space(drive: &str, room: Room, linux: u64, shared: u64) -> Result<Plan, String> {
+    // Validate the actual requested shared size before adding installer space.
+    // Otherwise a tiny shared partition would bypass make_room's minimum.
+    if shared > 0 && shared < SHARED_MIN {
+        return Err(format!("a shared partition under {:.0} GB isn't worth making", SHARED_MIN as f64 / 1e9));
+    }
     let mut plan = make_room(
         drive,
         room,
@@ -220,6 +225,11 @@ mod tests {
     }
 
     #[test]
+    fn an_install_rejects_a_too_small_shared_partition() {
+        assert!(install_space("D:", room(1000, 300), 120 * GB, 2 * GB).is_err());
+    }
+
+    #[test]
     fn the_slider_starts_at_the_recommended_size_when_it_fits() {
         let s = slider(room(1000, 300), 30, 120).expect("slider");
         assert_eq!((s.min, s.start, s.max), (30 * GB, 120 * GB, 680 * GB));
@@ -265,3 +275,4 @@ mod device_tests {
         assert_eq!(linux_device("MMC", 2), "/dev/mmcblk0p2");
     }
 }
+

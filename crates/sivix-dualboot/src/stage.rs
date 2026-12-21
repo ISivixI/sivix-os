@@ -17,11 +17,9 @@ use sivix_core::log;
 
 use crate::answers::{self, Answers};
 use crate::catalog::Distro;
+use crate::install_safety;
 
 const NO_WINDOW: u32 = 0x0800_0000;
-
-/// FAT32's limit, less a little, since a file exactly at the limit is also refused.
-const FAT32_MAX_FILE: u64 = 4 * 1024 * 1024 * 1024 - 1;
 
 fn powershell(script: &str) -> Result<String, String> {
     log::line(&format!("dualboot stage: {script}"));
@@ -56,10 +54,10 @@ fn mount(iso: &Path) -> Result<String, String> {
         "$i = Mount-DiskImage -ImagePath '{}' -PassThru -ErrorAction Stop; \
          Start-Sleep -Milliseconds 500; \
          ($i | Get-Volume).DriveLetter",
-        iso.display()
+        iso.to_string_lossy().replace('\'', "''")
     ))?;
     let letter = letter.trim().to_string();
-    if letter.len() != 1 {
+    if install_safety::normalize_drive(&letter).is_err() {
         let _ = unmount(iso);
         return Err("the image mounted but Windows gave it no drive letter".into());
     }
@@ -69,22 +67,35 @@ fn mount(iso: &Path) -> Result<String, String> {
 fn unmount(iso: &Path) -> Result<(), String> {
     powershell(&format!(
         "Dismount-DiskImage -ImagePath '{}' -ErrorAction SilentlyContinue | Out-Null",
-        iso.display()
+        iso.to_string_lossy().replace('\'', "''")
     ))
     .map(drop)
 }
 
 /// The largest file in the mounted image, so a copy that can't fit is refused before it
 /// starts rather than half way through.
-fn largest_file(root: &str) -> Result<(String, u64), String> {
+fn inspect_root(root: &str) -> Result<(), String> {
     let text = powershell(&format!(
-        "$f = Get-ChildItem -LiteralPath '{root}:\\' -Recurse -File -ErrorAction SilentlyContinue | \
-         Sort-Object Length -Descending | Select-Object -First 1; \
-         if ($f) {{ \"$($f.Length)|$($f.Name)\" }} else {{ '0|' }}"
+        "$files = @(Get-ChildItem -LiteralPath '{root}:\\' -Recurse -Force -File -ErrorAction Stop); \
+         $f = $files | Sort-Object Length -Descending | Select-Object -First 1; \
+         $sum = ($files | Measure-Object Length -Sum).Sum; \
+         $loader = Test-Path -LiteralPath '{root}:\\EFI\\BOOT\\BOOTX64.EFI' -PathType Leaf; \
+         if ($f) {{ \"$($f.Length)|$sum|$loader|$($f.Name)\" }} else {{ '0|0|False|' }}"
     ))?;
-    let line = text.trim();
-    let (size, name) = line.split_once('|').unwrap_or(("0", ""));
-    Ok((name.to_string(), size.parse().unwrap_or(0)))
+    let mut fields = text.trim().splitn(4, '|');
+    let largest = fields.next().and_then(|v| v.parse().ok()).ok_or("Could not inspect the ISO's largest file.")?;
+    let total = fields.next().and_then(|v| v.parse().ok()).ok_or("Could not measure the ISO contents.")?;
+    let has_loader = fields.next().is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let name = fields.next().unwrap_or("ISO file");
+    install_safety::check_image(name, largest, total, crate::space::INSTALLER_BYTES, has_loader)
+}
+
+/// Test the verified image *before* any volume is resized. A mount is read-only.
+pub fn inspect(iso: &Path) -> Result<(), String> {
+    let letter = mount(iso)?;
+    let result = inspect_root(&letter);
+    let cleanup = unmount(iso);
+    result.and(cleanup)
 }
 
 /// What a staging run has to be told. The partition is named by its drive letter, because
@@ -110,13 +121,7 @@ pub fn stage(
 ) -> Result<String, String> {
     let letter = mount(iso)?;
     let result = (|| {
-        let (name, size) = largest_file(&letter)?;
-        if size > FAT32_MAX_FILE {
-            return Err(format!(
-                "{name} in this image is {:.1} GB, and the installer partition is FAT32, which can't hold a file over 4 GB. This distro needs a USB stick.",
-                size as f64 / 1e9
-            ));
-        }
+        inspect_root(&letter)?;
         powershell(&format!(
             "Copy-Item -Path '{letter}:\\*' -Destination '{to}:\\' -Recurse -Force -ErrorAction Stop",
             to = target.letter
@@ -133,3 +138,4 @@ pub fn stage(
     let _ = unmount(iso);
     result
 }
+

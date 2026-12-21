@@ -435,12 +435,20 @@ impl Disk {
 
 /// BitLocker, as `manage-bde` reports it. `None` when the tool isn't there at all.
 pub fn bitlocker_on(drive: &str) -> Option<bool> {
-    let text = run("manage-bde.exe", &["-status", drive, "-protectors"])?;
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains("protection") {
-        return None;
+    // -protectors is a separate manage-bde verb, not a -status option.
+    // Never turn an unrecognised status (including another language) into "off".
+    let text = run("manage-bde.exe", &["-status", drive])?;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if key.trim().eq_ignore_ascii_case("Protection Status") {
+            return match value.trim().to_ascii_lowercase().as_str() {
+                "protection on" => Some(true),
+                "protection off" => Some(false),
+                _ => None,
+            };
+        }
     }
-    Some(lower.contains("protection on"))
+    None
 }
 
 /// Whether Windows itself believes it can hibernate (`powercfg /a`).
@@ -589,3 +597,4 @@ pub fn total_ram() -> u64 {
         16 * 1024 * 1024 * 1024
     }
 }
+

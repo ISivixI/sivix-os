@@ -96,7 +96,7 @@ impl Runner {
                 Before::Hibernate { on: probe::hibernate_on() }
             }
             Op::SetFastStartup { .. } => Before::FastStartup { on: probe::fast_startup_on() },
-            Op::SetBootNext { .. } | Op::ClearBootNext => Before::BootNext {
+            Op::SetBootNext { .. } | Op::ClearBootNext | Op::BootNextCreated => Before::BootNext {
                 entry: probe::read_var("BootNext")
                     .map(|b| boot::parse_order(&b))
                     .and_then(|v| v.first().copied()),
@@ -122,6 +122,11 @@ impl Runner {
     pub fn run(&mut self, plan: &Plan) -> Result<(), String> {
         for step in &plan.steps {
             self.journal.record(now(), step.op.clone(), self.before(&step.op));
+            if !self.dry_run {
+                // Persist before a firmware or power step; a successful
+                // hibernation/reboot may not return control for a long time.
+                save_journal(&self.journal)?;
+            }
             log::line(&format!(
                 "dualboot{}: {}",
                 if self.dry_run { " (dry run)" } else { "" },
@@ -149,9 +154,11 @@ impl Runner {
                 Err(why) => {
                     self.journal.failed(&why);
                     log::line(&format!("dualboot: stopped — {why}"));
+                    let _ = save_journal(&self.journal);
                     return Err(why);
                 }
             }
+            save_journal(&self.journal)?;
         }
         Ok(())
     }
@@ -223,11 +230,13 @@ impl Runner {
                 if !probe::enable_firmware_privilege() {
                     return Err("this PC wouldn't grant the firmware privilege".into());
                 }
-                let disk = probe::system_disk().ok_or("this PC's disk couldn't be read")?;
+                // The setup wizard may have selected a different disk from C:.
+                let selected = crate::disk::target();
+                let disk = probe::disk_of_letter(&selected).ok_or("the selected installation disk couldn't be read")?;
                 let part = disk
                     .partitions
                     .iter()
-                    .find(|p| p.guid.as_deref() == Some(partition_guid.as_str()))
+                    .find(|p| p.guid.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(partition_guid)))
                     .ok_or_else(|| format!("no partition with the id {partition_guid}"))?;
                 let drive = disk
                     .hard_drive(part)
@@ -235,13 +244,17 @@ impl Runner {
                 let bytes = boot::encode(description, loader, &drive)
                     .ok_or("the firmware entry couldn't be built")?;
                 let (entries, order, _) = probe::boot_entries();
-                let id = boot::free_id(&entries).ok_or("the firmware has no room for another entry")?;
+                if order.is_empty() {
+                    return Err("the existing boot order could not be read; no entry was created".into());
+                }
+                let id = (0u16..=0x00ff).find(|id| {
+                    !entries.iter().any(|entry| entry.id == *id)
+                        && !order.contains(id)
+                        && probe::read_var(&boot::var_name(*id)).is_none()
+                }).ok_or("the firmware has no verified free boot-entry number")?;
                 write_var(&boot::var_name(id), &bytes)?;
-                // Listed as well as created: firmware that only reads BootOrder would
-                // otherwise never see it.
-                let mut new_order = vec![id];
-                new_order.extend(order.iter().copied().filter(|e| *e != id));
-                write_var("BootOrder", &boot::encode_order(&new_order))?;
+                // BootNext names Boot#### directly. Do not change the permanent
+                // boot order or let an installer become the default boot entry.
                 log::line(&format!("dualboot: added {} — {description}", boot::var_name(id)));
                 self.created = Some(id);
                 Ok(())
@@ -283,14 +296,40 @@ pub fn journal_path() -> std::path::PathBuf {
     sivix_core::config_dir().join("dualboot-journal.json")
 }
 
+fn save_journal(journal: &Journal) -> Result<(), String> {
+    let path = journal_path();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("couldn't create the dualboot journal directory: {e}"))?;
+    }
+    std::fs::write(path, journal.to_json()).map_err(|e| format!("couldn't save the dualboot journal: {e}"))
+}
+
 /// Carries out a plan and keeps its journal. Returns the error of the step that stopped it.
 pub fn run_plan(what: &str, plan: &Plan, dry_run: bool) -> Result<(), String> {
     let mut runner = Runner::new(what, dry_run);
     let result = runner.run(plan);
-    if let Some(d) = journal_path().parent() {
-        let _ = std::fs::create_dir_all(d);
+    if dry_run {
+        return result;
     }
-    let _ = std::fs::write(journal_path(), runner.journal.to_json());
+    if what == "switch-to-linux" {
+        if let Err(why) = result {
+            let undo = runner.journal.undo();
+            if !undo.is_empty() {
+                // Use the in-memory switch journal, never an untrusted on-disk
+                // plan. The switch path cannot contain a disk change.
+                if undo.touches_disk() {
+                    return Err(format!("{why}; unexpected disk operation in switch rollback; stopped"));
+                }
+                let mut rollback = Runner::new("rollback failed switch", false);
+                return match rollback.run(&undo) {
+                    Ok(()) => Err(format!("{why}; the previous settings and boot target were restored")),
+                    Err(error) => Err(format!("{why}; automatic rollback failed: {error}. Check the firmware before restarting")),
+                };
+            }
+            return Err(why);
+        }
+        return Ok(());
+    }
     result
 }
 
@@ -399,6 +438,7 @@ pub fn run_elevated(what: &str, plan: &Plan, dry_run: bool) -> Result<(), String
 
 /// The elevated helper's body for `--dualboot-apply-admin`. Returns the exit code.
 pub fn run_admin(what: &str, dry_run: bool) -> i32 {
+    let dry_run = dry_run || sivix_core::config::Config::load().dualboot_dry_run;
     let say = |text: &str| {
         let _ = std::fs::write(result_path(), text);
     };
@@ -472,6 +512,7 @@ pub fn make_room(linux_gib: u64, shared_gib: u64, dry_run: bool) -> Result<(), S
 
 /// The elevated helper's body for `--dualboot-make-room-admin`.
 pub fn run_make_room_admin(linux_gib: u64, shared_gib: u64, dry_run: bool) -> i32 {
+    let dry_run = dry_run || sivix_core::config::Config::load().dualboot_dry_run;
     let say = |text: &str| {
         if let Some(d) = result_path().parent() {
             let _ = std::fs::create_dir_all(d);
@@ -479,7 +520,7 @@ pub fn run_make_room_admin(linux_gib: u64, shared_gib: u64, dry_run: bool) -> i3
         let _ = std::fs::write(result_path(), text);
     };
     let plan = match room().and_then(|r| {
-        crate::space::make_room("C:", r, linux_gib * 1_000_000_000, shared_gib * 1_000_000_000)
+        crate::space::make_room("C:", r, crate::install_safety::gigabytes(linux_gib)?, crate::install_safety::gigabytes(shared_gib)?)
     }) {
         Ok(p) => p,
         Err(why) => {
@@ -505,3 +546,4 @@ pub fn relaunch_elevated(arg: &str) -> Result<(), String> {
         Elevation::Failed(why) => Err(why),
     }
 }
+

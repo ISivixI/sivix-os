@@ -1920,14 +1920,25 @@ impl Setup {
                 let busy = !self.shared.linux_done.load(Ordering::Acquire);
                 let failed = self.shared.linux_failed.load(Ordering::Acquire);
                 let name = choice.linux.title();
-                let title = if failed { "Linux couldn't be set up".to_string() } else if busy { format!("Getting {name} ready") } else { "You're all set".to_string() };
+                let practice = self.base.dualboot_dry_run;
+                let title = if failed {
+                    "Linux couldn't be set up".to_string()
+                } else if busy {
+                    format!("Getting {name} ready")
+                } else if practice {
+                    "Practice run complete".to_string()
+                } else {
+                    "Installer prepared".to_string()
+                };
                 p.text(&title, 0.0, 0.0, r.w, 48.0, 34.0, Weight::Bold, Align::Center, FG);
                 let sub = if failed {
-                    "Nothing on your drive was changed. You can try again from Settings → Linux."
+                    "Check the install error and logs before trying again from Settings → Linux."
                 } else if busy {
                     "Downloading and checking the installer. While you wait, here is how switching will work."
+                } else if practice {
+                    "Linux was not installed. No drive changes were made."
                 } else {
-                    "Sivix OS is starting…"
+                    "Linux is not ready until its installer finishes."
                 };
                 p.text(sub, 0.0, 54.0, r.w, 24.0, 15.5, Weight::Regular, Align::Center, DIM);
             }
@@ -3724,3 +3735,4 @@ fn draw_linux_demo(p: &Painter, w: f32, h: f32, acc: Color, linux: Linux) {
         p.text_wrapped(s, rx + 46.0, y + 26.0, rw - 56.0, 26.0, 11.5, Weight::Regular, Align::Leading, white.with_alpha(0.6));
     }
 }
+
