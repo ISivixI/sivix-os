@@ -60,6 +60,7 @@ pub fn identify_new<'a>(
     linux_size: u64,
     shared_size: u64,
     installer_size: u64,
+    slack: u64,
     installer_letter: &str,
 ) -> Result<(&'a PartitionIdentity, &'a PartitionIdentity), String> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -84,7 +85,7 @@ pub fn identify_new<'a>(
             return Err("A pre-existing partition changed unexpectedly.".into());
         }
     }
-    let requested = linux_size.checked_add(shared_size).and_then(|n| n.checked_add(installer_size))
+    let requested = linux_size.checked_add(shared_size).and_then(|n| n.checked_add(installer_size)).and_then(|n| n.checked_add(slack))
         .ok_or("The partition sizes overflow.")?;
     let actual = old_source.size.checked_sub(new_source.size)
         .ok_or("The selected volume unexpectedly grew.")?;
@@ -142,39 +143,39 @@ mod tests {
     }
     #[test] fn different_drive_and_hidden_partitions() {
         let (old, new) = disks();
-        let (root, installer) = identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "E").unwrap();
+        let (root, installer) = identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "E").unwrap();
         assert_eq!(root.guid, new[2].guid);
         assert_eq!(installer.guid, new[4].guid);
     }
     #[test] fn rejects_old_installer_letter() {
         let (old, new) = disks();
-        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "D").is_err());
+        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "D").is_err());
     }
     #[test] fn rejects_replaced_source() {
         let (old, mut new) = disks();
         new[1].guid = part(6, 1, 138, Some("D")).guid;
-        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "E").is_err());
+        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "E").is_err());
     }
     #[test] fn rejects_partition_outside_released_region() {
         let (old, mut new) = disks();
         new[2].offset = 205*GB;
-        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "E").is_err());
+        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "E").is_err());
     }
     #[test] fn rejects_overlapping_partitions() {
         let (old, mut new) = disks();
         new[4].offset = 188 * GB;
-        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "E").is_err());
+        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "E").is_err());
     }
     #[test] fn accepts_a_shared_partition_only_when_it_is_new() {
         let (old, mut new) = disks();
         new[1].size -= 10 * GB;
         new.push(part(6, 129, 10, Some("F")));
-        assert!(identify_new(&old, &new, "D", 50*GB, 10*GB, 12*GB, "E").is_ok());
+        assert!(identify_new(&old, &new, "D", 50*GB, 10*GB, 12*GB, 0, "E").is_ok());
     }
     #[test] fn rejects_unknown_guid() {
         let (mut old, new) = disks();
         old[0].guid.clear();
-        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, "E").is_err());
+        assert!(identify_new(&old, &new, "D", 50*GB, 0, 12*GB, 0, "E").is_err());
     }
     #[test] fn rejects_bad_drive_and_overflow() {
         assert_eq!(normalize_drive(" d: ").unwrap(), "D");

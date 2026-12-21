@@ -200,7 +200,7 @@ pub fn run_admin(
     let installer_letter = crate::disk::volume_letter_by_label("SIVIXINST")?;
     let (root, installer) = install_safety::identify_new(
         &before_ids, &after_ids, &letter, linux_bytes, shared_bytes,
-        space::INSTALLER_BYTES, &installer_letter,
+        space::INSTALLER_BYTES, space::SLACK_BYTES, &installer_letter,
     )?;
     let target = Target { letter: installer_letter, guid: installer.guid.clone() };
     let answers = answers_for(&windows, &root.guid)?;
@@ -324,7 +324,7 @@ pub fn install(
         |iso| {
             log::line(&format!("dualboot: installing {} from {}", distro.name, iso.display()));
             let _ = std::fs::remove_file(apply::result_path());
-            match apply::elevate(&format!(
+            match apply::elevate_until_done(&format!(
                 "--dualboot-install-admin {distro_id} {linux_gib} {shared_gib} \"{}\" --drive {letter}",
                 iso.display()
             )) {
@@ -365,7 +365,7 @@ mod practice_tests {
     fn selected_f_volume_not_c_can_supply_the_install() {
         let chosen = test_disk("F", 500_000_000_000, Some(200_000_000_000));
         let plan = selected_plan("F", &chosen, 100_000_000_000, 32_000_000_000).unwrap();
-        assert!(matches!(&plan.steps[0].op, Op::ShrinkVolume { drive, bytes } if drive == "F:" && *bytes == 144_000_000_000));
+        assert!(matches!(&plan.steps[0].op, Op::ShrinkVolume { drive, bytes } if drive == "F:" && *bytes == 144_000_000_000 + space::SLACK_BYTES));
         assert!(selected_plan("C", &chosen, 100_000_000_000, 0).is_err());
     }
 

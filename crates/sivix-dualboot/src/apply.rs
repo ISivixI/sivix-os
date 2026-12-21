@@ -387,6 +387,17 @@ pub enum Elevation {
 
 /// Starts this program again with administrator rights — one UAC prompt — and waits.
 pub(crate) fn elevate(args: &str) -> Elevation {
+    // A switch hibernates the machine, so the helper may never answer at all.
+    elevate_for(args, 2 * 60 * 1000)
+}
+
+/// For disk work, which can take many minutes: giving up early would report a failure
+/// while the drive is still being changed.
+pub(crate) fn elevate_until_done(args: &str) -> Elevation {
+    elevate_for(args, u32::MAX)
+}
+
+fn elevate_for(args: &str, wait_ms: u32) -> Elevation {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -418,8 +429,7 @@ pub(crate) fn elevate(args: &str) -> Elevation {
         if info.hProcess.is_invalid() {
             return Elevation::Failed("the helper didn't start".into());
         }
-        // A switch hibernates the machine, so the helper may never answer at all.
-        WaitForSingleObject(info.hProcess, 2 * 60 * 1000);
+        WaitForSingleObject(info.hProcess, wait_ms);
         let mut code = 0u32;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);

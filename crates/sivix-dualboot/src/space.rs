@@ -84,6 +84,10 @@ pub fn make_room(drive: &str, room: Room, linux: u64, shared: u64) -> Result<Pla
 /// The installer's own small partition: big enough for any image Sivix will copy onto it.
 pub const INSTALLER_BYTES: u64 = 12_000_000_000;
 
+/// Freed on top of what was asked for. Windows rounds each new partition up to a whole
+/// megabyte, so freeing exactly the total leaves the last one with no room.
+pub const SLACK_BYTES: u64 = 64 * 1_048_576;
+
 /// The whole disk side of an install: room for Linux, the shared partition, and the
 /// temporary FAT32 partition the installer itself runs from. The installer partition is
 /// created last so it is the one at the end of the disk, which is the one removed again.
@@ -108,6 +112,15 @@ pub fn install_space(drive: &str, room: Room, linux: u64, shared: u64) -> Result
     }
     if shared == 0 {
         plan.steps.retain(|s| !matches!(s.op, Op::CreatePartition { fs: Fs::ExFat, .. }));
+    }
+    for step in plan.steps.iter_mut() {
+        if let Op::ShrinkVolume { bytes, .. } = &mut step.op {
+            let total = bytes.checked_add(SLACK_BYTES).ok_or("those sizes don't add up")?;
+            if total > room.available() {
+                return Err("there isn't quite enough room; pick a slightly smaller size".into());
+            }
+            *bytes = total;
+        }
     }
     plan.steps.push(Step {
         op: Op::CreatePartition {
