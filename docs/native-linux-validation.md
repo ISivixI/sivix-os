@@ -144,6 +144,11 @@ An ISO download and existing firmware descriptions are not installation evidence
 
 Seen on an Intel AX210 (Killer AX1675x): after Windows hibernated, Fedora listed no Wi-Fi
 adapter. Disabling the adapter in Device Manager before switching fixed it. The switch now
-does this itself and restores it with the `Sivix Wi-Fi restore` scheduled task. To check on
-hardware: switch to Linux, confirm Wi-Fi, switch back, and confirm Windows reconnects and
-the task is gone.
+does this itself (not persistently, so a restart always brings it back). To check on
+hardware: switch to Linux, confirm Wi-Fi, switch back, and confirm Windows reconnects.
+
+## Powering back on after hibernating
+
+Hibernation switches the PC off. The switch arms a 20 second wake timer so that the
+firmware clock starts it again. To check on hardware: the PC must start Fedora with no key
+press. If it stays off, the delay is too short for that PC or its firmware ignores the alarm.

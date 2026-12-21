@@ -71,16 +71,19 @@ fn check_receipt() -> Result<(InstallProof, String), String> {
         .map_err(|_| "No Sivix-managed native installation was staged. Downloading an ISO does not install Linux.".to_string())?;
     let old: InstallProof = serde_json::from_slice(&raw).map_err(|_| "The pending installation record is invalid")?;
     let proof = InstallProof::new(&old.root, &old.esp, &old.staging)?;
-    let letter = crate::install_safety::normalize_drive(&crate::disk::volume_letter_by_label("SIVIXINST")?)?;
-    let disk = crate::probe::disk_of_letter(&letter).ok_or("The installer partition could not be read")?;
-    let same_guid = |p: &crate::probe::Partition, guid: &str| p.guid.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(guid));
-    if !disk.partitions.iter().any(|p| same_guid(p, &proof.staging)
-            && p.letter.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(&letter)))
-        || !disk.partitions.iter().any(|p| same_guid(p, &proof.root)) {
+    // Asked of Windows directly: the same questions through PowerShell took seconds each.
+    let drive = crate::native::letter_by_label("SIVIXINST").ok_or("The installer partition could not be found")?;
+    let letter = crate::install_safety::normalize_drive(&drive.to_string())?;
+    let (disk, staging) = crate::native::partition(drive).ok_or("The installer partition could not be read")?;
+    let on_disk = crate::native::partitions(disk).ok_or("The installer disk could not be read")?;
+    if !staging.id.eq_ignore_ascii_case(&proof.staging)
+        || !on_disk.iter().any(|p| p.id.eq_ignore_ascii_case(&proof.root)) {
         return Err("The installer or root partition no longer matches the pending installation".into());
     }
-    let windows = crate::probe::system_disk().ok_or("The Windows EFI partition could not be read")?;
-    if !windows.partitions.iter().any(|p| same_guid(p, &proof.esp) && p.kind.to_ascii_lowercase().contains("system")) {
+    let windows = crate::native::partition('C')
+        .and_then(|(disk, _)| crate::native::partitions(disk))
+        .ok_or("The Windows EFI partition could not be read")?;
+    if !windows.iter().any(|p| p.id.eq_ignore_ascii_case(&proof.esp) && p.kind == crate::native::ESP_TYPE) {
         return Err("The EFI partition no longer matches the pending installation".into());
     }
     let path = std::path::PathBuf::from(format!("{letter}:\\sivix-firstboot.txt"));
