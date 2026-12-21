@@ -114,7 +114,9 @@ pub const DISTROS: &[Distro] = &[
         recommended_gib: 100,
         unattended: Unattended::Kickstart,
         source: Source::Index {
-            url: "https://download.fedoraproject.org/pub/fedora/linux/releases/",
+            // The master server, not the `download.` redirector: that sends each request to
+            // a different mirror, and not all of them list files the same way or are in sync.
+            url: "https://dl.fedoraproject.org/pub/fedora/linux/releases/",
             path: "*/Everything/x86_64/iso",
             iso: "Fedora-Everything-netinst-x86_64-*.iso",
             checksums: "*-CHECKSUM",

@@ -23,6 +23,12 @@ pub fn listing(html: &str) -> Vec<Listed> {
         let Some(end) = rest.find('"') else { break };
         let href = &rest[..end];
         rest = &rest[end + 1..];
+        // Some servers write `./name`, or the whole path for a file.
+        let href = href.strip_prefix("./").unwrap_or(href);
+        let href = match href.rsplit_once('/') {
+            Some((_, file)) if !file.is_empty() && (href.starts_with('/') || href.starts_with("https://")) => file,
+            _ => href,
+        };
         let name = href.trim_end_matches('/');
         let skip = name.is_empty()
             || name.starts_with('?')
@@ -158,6 +164,13 @@ mod tests {
     <a href="https://ubuntu.com/">Home</a>
     <a href="FOOTER.html">FOOTER.html</a>
     "#;
+
+    #[test]
+    fn file_links_written_as_paths_are_still_files() {
+        let html = r#"<a href="./a.iso">a</a><a href="/pub/x/b.iso">b</a><a href="https://m.example/pub/x/c.iso">c</a><a href="/pub/">up</a>"#;
+        let names: Vec<String> = listing(html).into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["a.iso", "b.iso", "c.iso"]);
+    }
 
     #[test]
     fn reads_a_directory_listing() {

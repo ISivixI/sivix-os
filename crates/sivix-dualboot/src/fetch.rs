@@ -49,6 +49,19 @@ fn fetch_text(url: &str) -> Result<String, String> {
 
 /// Turns a distro into the exact file to fetch and the checksum file that vouches for it.
 pub fn resolve(distro: &Distro) -> Result<Found, String> {
+    // Mirrors fail or lag now and then, so one bad listing isn't the last word.
+    let mut result = resolve_once(distro);
+    for wait in [2, 5] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        result = resolve_once(distro);
+    }
+    result
+}
+
+fn resolve_once(distro: &Distro) -> Result<Found, String> {
     if let Some(found) = iso::fixed(distro) {
         return Ok(found);
     }
