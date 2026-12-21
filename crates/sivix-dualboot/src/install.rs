@@ -50,8 +50,8 @@ pub fn get_image(
     cancel: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
     let found = fetch::resolve(distro)?;
-    let hash = fetch::expected_hash(&found)?;
-    fetch::download(&found, &hash, progress, cancel)
+    let (hash, published_size) = fetch::expected_image(&found)?;
+    fetch::download_with_size(&found, &hash, published_size, progress, cancel)
 }
 
 /// Phase two and three, from inside the elevated helper.

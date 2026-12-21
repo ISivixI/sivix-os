@@ -90,11 +90,28 @@ pub fn resolve(distro: &Distro) -> Result<Found, String> {
     }
 }
 
+/// The checksum and optional exact byte count published by the mirror.
+pub fn expected_image(found: &Found) -> Result<(String, Option<u64>), String> {
+    let sums = fetch_text(&found.checksum_url)?;
+    let hash = iso::checksum_for(&found.file_name, &sums).ok_or_else(|| {
+        format!("{} isn't listed in the checksum file", found.file_name)
+    })?;
+    Ok((hash, checksum_bytes(&found.file_name, &sums)))
+}
+
 /// The SHA-256 the mirror says the image must have.
 pub fn expected_hash(found: &Found) -> Result<String, String> {
-    let sums = fetch_text(&found.checksum_url)?;
-    iso::checksum_for(&found.file_name, &sums).ok_or_else(|| {
-        format!("{} isn't listed in the checksum file", found.file_name)
+    expected_image(found).map(|(hash, _)| hash)
+}
+
+/// Fedora's checksum manifests can include a comment with the exact ISO size.
+fn checksum_bytes(file: &str, sums: &str) -> Option<u64> {
+    sums.lines().find_map(|line| {
+        let (name, size) = line.trim().strip_prefix('#')?.trim().split_once(':')?;
+        if name.trim() != file {
+            return None;
+        }
+        size.trim().strip_suffix(" bytes")?.trim().parse::<u64>().ok().filter(|n| *n > 0)
     })
 }
 
@@ -125,6 +142,18 @@ pub fn download(
     progress: &dyn Fn(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<PathBuf, String> {
+    download_with_size(found, expect, None, progress, cancel)
+}
+
+/// A mirror's published size takes precedence over an unavailable response size.
+/// The checksum is still the only test that authenticates the downloaded bytes.
+pub fn download_with_size(
+    found: &Found,
+    expect: &str,
+    published_size: Option<u64>,
+    progress: &dyn Fn(u64, u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
     let dir = cache_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
     let path = dir.join(&found.file_name);
@@ -132,12 +161,20 @@ pub fn download(
     // Already here and already right: nothing to do.
     if path.exists() && file_hash(&path).map(|h| h == expect).unwrap_or(false) {
         log::line(&format!("dualboot: {} is already downloaded", found.file_name));
+        if let Ok(meta) = std::fs::metadata(&path) {
+            progress(meta.len(), meta.len());
+        }
         return Ok(path);
     }
 
     log::line(&format!("dualboot: downloading {}", found.iso_url));
-    let mut child = Command::new(system_tool("curl.exe"))
-        .args([
+    // Capture the actual GET's response headers (including redirects and a
+    // 206 Content-Range for resumed transfers), rather than relying on HEAD.
+    let headers = DownloadHeaders::create(&dir);
+    let existing = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    progress(existing, published_size.filter(|n| *n >= existing).unwrap_or(0));
+    let mut command = Command::new(system_tool("curl.exe"));
+    command.args([
             "-fL",
             "--proto",
             "=https",
@@ -147,8 +184,11 @@ pub fn download(
             "3",
             "-o",
             &path.to_string_lossy(),
-            &found.iso_url,
-        ])
+        ]);
+    if let Some(headers) = &headers {
+        command.arg("--dump-header").arg(&headers.0);
+    }
+    let mut child = command.arg(&found.iso_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -156,7 +196,6 @@ pub fn download(
         .spawn()
         .map_err(|e| format!("Windows' curl.exe wouldn't start: {e}"))?;
 
-    let total = content_length(&found.iso_url).unwrap_or(0);
     loop {
         if cancel() {
             let _ = child.kill();
@@ -169,10 +208,16 @@ pub fn download(
             Err(e) => return Err(format!("the download couldn't be watched: {e}")),
         }
         let so_far = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let total = headers.as_ref().and_then(DownloadHeaders::total)
+            .or(published_size).filter(|n| *n >= so_far).unwrap_or(0);
         progress(so_far, total);
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    // Always report the actual complete file size, even when the server used
+    // chunked transfer encoding or omitted a length. The UI can now show 100%.
+    let size = std::fs::metadata(&path).map_err(|e| format!("couldn't measure the downloaded image: {e}"))?.len();
+    progress(size, size);
     let got = file_hash(&path)?;
     if got != expect {
         // A wrong file is never kept: a resumed download would only extend it.
@@ -187,21 +232,112 @@ pub fn download(
     Ok(path)
 }
 
-/// How big the download is, from the server's own headers. Best effort: the progress bar
-/// simply has no total without it.
-fn content_length(url: &str) -> Option<u64> {
-    let out = Command::new(system_tool("curl.exe"))
-        .args(["-fsIL", "--proto", "=https", "--max-time", "30", "-o", "NUL", "-w", "%{size_download}\n%{header_json}", url])
-        .stdin(Stdio::null())
-        .creation_flags(NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let json: serde_json::Value = serde_json::from_str(text.lines().last()?).ok()?;
-    json.get("content-length")?
-        .as_array()?
-        .first()?
-        .as_str()?
-        .parse()
-        .ok()
+/// A unique temporary header file owned by this download, removed on exit.
+struct DownloadHeaders(PathBuf);
+
+impl DownloadHeaders {
+    fn create(dir: &Path) -> Option<Self> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+        let path = dir.join(format!(".sivix-{}-{stamp}.headers", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+        Some(Self(path))
+    }
+
+    fn total(&self) -> Option<u64> {
+        if std::fs::metadata(&self.0).ok()?.len() > 1024 * 1024 {
+            return None;
+        }
+        let bytes = std::fs::read(&self.0).ok()?;
+        http_total(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+impl Drop for DownloadHeaders {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Only the last complete successful response counts, never a redirect's
+/// length or the remaining byte count of a resumed transfer.
+fn http_total(headers: &str) -> Option<u64> {
+    let mut status = None;
+    let mut lengths = Vec::<u64>::new();
+    let mut range = None;
+    let mut chunked = false;
+    let mut complete = None;
+    for line in headers.lines().map(|s| s.trim_end_matches('\r')) {
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            status = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+            lengths.clear();
+            range = None;
+            chunked = false;
+            complete = None;
+        } else if line.is_empty() {
+            if let Some(code) = status.take() {
+                complete = match code {
+                    206 => range,
+                    200 if !chunked => lengths.first().copied()
+                        .filter(|n| *n > 0 && lengths.iter().all(|v| v == n)),
+                    _ => None,
+                };
+            }
+        } else if status.is_some() {
+            if let Some((key, value)) = line.split_once(':') {
+                let value = value.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    lengths.push(value.parse::<u64>().unwrap_or(0));
+                } else if key.eq_ignore_ascii_case("content-range") {
+                    range = range_total(value);
+                } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                    chunked |= value.split(',').any(|v| v.trim().eq_ignore_ascii_case("chunked"));
+                }
+            }
+        }
+    }
+    complete
+}
+
+fn range_total(value: &str) -> Option<u64> {
+    let (unit, range) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    let (start, end, total) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?, total.parse::<u64>().ok()?);
+    (start <= end && end < total).then_some(total)
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn checksum_comment_is_exact_and_bound_to_the_image() {
+        let sums = "# other.iso: 2400 bytes\n# Fedora.iso: 1200000000 bytes\n";
+        assert_eq!(checksum_bytes("Fedora.iso", sums), Some(1_200_000_000));
+        assert_eq!(checksum_bytes("missing.iso", sums), None);
+    }
+
+    #[test]
+    fn final_get_length_not_redirect_length() {
+        let headers = "HTTP/1.1 302 Found\r\nContent-Length: 123\r\n\r\nHTTP/2 200 OK\r\ncontent-length: 1258291200\r\n\r\n";
+        assert_eq!(http_total(headers), Some(1_258_291_200));
+    }
+
+    #[test]
+    fn resume_uses_full_content_range_not_remaining_bytes() {
+        let headers = "HTTP/2 206 Partial Content\r\nContent-Length: 300\r\nContent-Range: bytes 700-999/1000\r\n\r\n";
+        assert_eq!(http_total(headers), Some(1000));
+        assert_eq!(http_total("HTTP/2 206 Partial Content\r\nContent-Length: 300\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn unknown_or_incomplete_headers_never_report_fake_totals() {
+        assert_eq!(http_total("HTTP/2 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"), None);
+        assert_eq!(http_total("HTTP/2 200 OK\r\nContent-Length: 1000\r\n"), None);
+        assert_eq!(http_total("HTTP/2 200 OK\r\nContent-Length: 1000\r\nContent-Length: 2000\r\n\r\n"), None);
+        assert_eq!(range_total("bytes 900-1100/1000"), None);
+    }
 }

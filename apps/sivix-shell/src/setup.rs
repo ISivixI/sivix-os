@@ -264,6 +264,74 @@ fn fmt_big(b: u64) -> String {
     }
 }
 
+/// An exact server total, a clearly labeled catalog estimate, or an
+/// indeterminate download. Never invent a percentage or ETA from zero bytes.
+fn native_download_progress(so_far: u64, total: u64, estimate: u64, rate: f64) -> (Option<u32>, bool, String) {
+    let exact = total > 0 && total >= so_far;
+    if exact && total == so_far {
+        return (Some(100), false, format!("{} of {} downloaded. Checking checksum…", fmt_big(so_far), fmt_big(total)));
+    }
+    let approximate = !exact && estimate > so_far;
+    let target = if exact { Some(total) } else if approximate { Some(estimate) } else { None };
+    let pct = target.map(|n| ((u128::from(so_far) * 100 / u128::from(n)).min(99)) as u32);
+    let mut msg = match target {
+        Some(n) if approximate => format!("{} of about {}", fmt_big(so_far), fmt_big(n)),
+        Some(n) => format!("{} of {}", fmt_big(so_far), fmt_big(n)),
+        None => format!("{} downloaded, total not reported", fmt_big(so_far)),
+    };
+    if rate.is_finite() && rate >= 1_000_000.0 {
+        msg.push_str(&format!(", {:.0} MB/s", rate / 1e6));
+        if let Some(n) = target {
+            let seconds = ((n - so_far) as f64 / rate).ceil() as u64;
+            let eta = if seconds >= 90 {
+                format!("about {} min left", seconds.div_ceil(60))
+            } else {
+                format!("about {} sec left", seconds.max(1))
+            };
+            msg.push_str(&format!(", {eta}"));
+        }
+    }
+    (pct, approximate, msg)
+}
+
+#[cfg(test)]
+mod native_download_tests {
+    use super::*;
+
+    #[test]
+    fn displays_exact_total_and_percentage() {
+        let (pct, estimate, text) = native_download_progress(797_000_000, 1_200_000_000, 0, 44_000_000.0);
+        assert_eq!(pct, Some(66));
+        assert!(!estimate);
+        assert!(text.contains("797 MB of 1.2 GB") && text.contains("44 MB/s"));
+    }
+
+    #[test]
+    fn missing_total_uses_a_labeled_estimate() {
+        let (pct, estimate, text) = native_download_progress(797_000_000, 0, 1_200_000_000, 44_000_000.0);
+        assert_eq!(pct, Some(66));
+        assert!(estimate);
+        assert!(text.contains("of about 1.2 GB"));
+    }
+
+    #[test]
+    fn exceeded_estimate_becomes_indeterminate_and_has_no_eta() {
+        let (pct, estimate, text) = native_download_progress(1_400_000_000, 0, 1_200_000_000, 44_000_000.0);
+        assert_eq!(pct, None);
+        assert!(!estimate);
+        assert!(text.contains("total not reported"));
+        assert!(!text.contains("left") && !text.contains("almost done"));
+    }
+
+    #[test]
+    fn complete_download_retains_the_actual_size_during_checksum() {
+        let (pct, estimate, text) = native_download_progress(1_200_000_000, 1_200_000_000, 0, 0.0);
+        assert_eq!(pct, Some(100));
+        assert!(!estimate);
+        assert!(text.contains("1.2 GB of 1.2 GB") && text.contains("Checking checksum"));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Linux {
     No,
@@ -320,9 +388,9 @@ struct Shared {
     applied: AtomicBool,
     /// Set when the speed-and-cleanup step has finished (or wasn't asked for).
     speed_done: AtomicBool,
-    /// Linux install (WSL2): finished or not asked for, and (percent, message).
+    /// Linux install: finished or not asked for, and (known/estimated percent, estimate flag, message).
     linux_done: AtomicBool,
-    linux: Mutex<(u32, String)>,
+    linux: Mutex<(Option<u32>, bool, String)>,
     linux_restart: AtomicBool,
     linux_failed: AtomicBool,
     /// What the drive page shows; filled in by a background read.
@@ -2076,11 +2144,11 @@ impl Setup {
                 p.text("Later", 0.0, 0.0, r.w, r.h, 15.5, Weight::Medium, Align::Center, FG);
             }
             ItemKind::LinuxProgress => {
-                let (pct, msg) = self.shared.linux.lock().unwrap().clone();
+                let (pct, estimated, msg) = self.shared.linux.lock().unwrap().clone();
                 let done = self.shared.linux_done.load(Ordering::Acquire);
                 let bw = r.w;
                 p.fill_rrect(0.0, 0.0, bw, 10.0, 5.0, Color::WHITE.with_alpha(0.10));
-                let fw = (bw * pct.min(100) as f32 / 100.0).max(10.0);
+                let fw = (bw * pct.unwrap_or(0).min(100) as f32 / 100.0).max(10.0);
                 p.fill_rrect(0.0, 0.0, fw, 10.0, 5.0, acc);
                 if !done {
                     // A soft glint sweeping along the filled part, so it never looks stuck.
@@ -2090,9 +2158,14 @@ impl Setup {
                     p.fill_rrect(gx, 0.0, 60.0, 10.0, 5.0, Color::WHITE.with_alpha(0.35));
                     p.pop_clip();
                 }
-                let line = if msg.is_empty() { "Waiting for the administrator prompt".to_string() } else { msg };
+                let line = if msg.is_empty() { "Preparing Linux".to_string() } else { msg };
                 p.text(&line, 0.0, 22.0, bw - 60.0, 24.0, 14.5, Weight::Medium, Align::Leading, FG);
-                p.text(&format!("{pct}%"), bw - 60.0, 22.0, 60.0, 24.0, 14.5, Weight::Bold, Align::Trailing, DIM);
+                let label = match pct {
+                    Some(n) if estimated => format!("~{n}%"),
+                    Some(n) => format!("{n}%"),
+                    None => "—".to_string(),
+                };
+                p.text(&label, bw - 60.0, 22.0, 60.0, 24.0, 14.5, Weight::Bold, Align::Trailing, DIM);
             }
             ItemKind::DoneCheck => {
                 p.fill_circle(r.w / 2.0, r.h / 2.0, r.w / 2.0 - 6.0, acc);
@@ -3309,7 +3382,7 @@ impl Setup {
         let pending = dir.join("linux-pending.txt");
         let _ = std::fs::remove_file(&pending);
         let fail = |shared: &Shared, msg: &str| {
-            *shared.linux.lock().unwrap() = (0, msg.to_string());
+            *shared.linux.lock().unwrap() = (None, false, msg.to_string());
             shared.linux_done.store(true, Ordering::Release);
         };
         if std::fs::write(&script, include_str!("linux-setup.ps1")).is_err() {
@@ -3347,7 +3420,7 @@ impl Setup {
                 if text.is_empty() {
                     if start.elapsed().as_secs() > 300 {
                         log::line("setup: Linux install never started (prompt not answered?)");
-                        *shared.linux.lock().unwrap() = (0, "Linux didn't start. You can add it later by running setup again.".into());
+                        *shared.linux.lock().unwrap() = (None, false, "Linux didn't start. You can add it later by running setup again.".into());
                         break;
                     }
                     continue;
@@ -3360,7 +3433,7 @@ impl Setup {
                 let state = parts.next().unwrap_or("");
                 let pct = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
                 let msg = parts.next().unwrap_or("").to_string();
-                *shared.linux.lock().unwrap() = (pct, msg.clone());
+                *shared.linux.lock().unwrap() = (Some(pct), false, msg.clone());
                 poke();
                 if state == "restart" {
                     log::line("setup: Linux needs a restart; it will continue after sign-in");
@@ -3546,39 +3619,43 @@ impl Setup {
         self.native_install = true;
         self.shared.linux_done.store(false, Ordering::Release);
         self.shared.linux_failed.store(false, Ordering::Release);
-        *self.shared.linux.lock().unwrap() = (0, "Checking your PC".to_string());
+        *self.shared.linux.lock().unwrap() = (None, false, "Resolving the installer download".to_string());
         let shared = self.shared.clone();
         let _ = std::thread::Builder::new().name("sivix-install".into()).spawn(move || {
             let dry = Config::load().dualboot_dry_run;
             log::line(&format!("setup: starting the {id} install ({gb} GB on {letter}:, {shared_gb} GB shared, practice mode {dry})"));
-            let start = std::time::Instant::now();
+            let estimate = sivix_dualboot::catalog::find(id)
+                .map(|d| u64::from(d.download_mib) * 1_048_576).unwrap_or(0);
+            let baseline = std::cell::Cell::new(None::<(u64, std::time::Instant)>);
             let progress = |so_far: u64, total: u64| {
-                let pct = if total > 0 { (so_far * 100 / total).min(100) as u32 } else { 0 };
-                let rate = so_far as f64 / start.elapsed().as_secs_f64().max(0.5);
-                let left = if rate > 1.0 && total > so_far { ((total - so_far) as f64 / rate) as u64 } else { 0 };
-                let eta = if left >= 90 { format!("about {} minutes left", left.div_ceil(60)) } else if left > 1 { format!("about {left} seconds left") } else { "almost done".to_string() };
-                let msg = if pct >= 100 {
-                    "Download finished. Checking it now.".to_string()
+                let (initial, started) = baseline.get().unwrap_or_else(|| {
+                    let pair = (so_far, std::time::Instant::now());
+                    baseline.set(Some(pair));
+                    pair
+                });
+                let elapsed = started.elapsed().as_secs_f64();
+                let rate = if elapsed >= 0.5 {
+                    so_far.saturating_sub(initial) as f64 / elapsed
                 } else {
-                    format!("{} of {}, {} MB/s, {eta}", fmt_big(so_far), fmt_big(total), (rate / 1e6).round() as u64)
+                    0.0
                 };
-                *shared.linux.lock().unwrap() = (pct, msg);
+                *shared.linux.lock().unwrap() = native_download_progress(so_far, total, estimate, rate);
             };
             let result = sivix_dualboot::install::install(id, gb, shared_gb, dry, &letter, &progress, &|| false);
             match result {
                 Ok(()) if dry => {
                     log::line("setup: practice install finished, nothing was changed");
-                    *shared.linux.lock().unwrap() = (100, "Download and checksum verified. No partitions or boot settings were changed.".into());
+                    *shared.linux.lock().unwrap() = (Some(100), false, "Download and checksum verified. No partitions or boot settings were changed.".into());
                     std::thread::sleep(std::time::Duration::from_secs(8));
                 }
                 Ok(()) => {
-                    *shared.linux.lock().unwrap() = (100, "Restarting into the installer…".into());
+                    *shared.linux.lock().unwrap() = (Some(100), false, "Restarting into the installer…".into());
                     std::thread::sleep(std::time::Duration::from_secs(8));
                 }
                 Err(why) => {
                     log::line(&format!("setup: the install stopped: {why}"));
                     shared.linux_failed.store(true, Ordering::Release);
-                    *shared.linux.lock().unwrap() = (0, format!("Stopped: {why}"));
+                    *shared.linux.lock().unwrap() = (None, false, format!("Stopped: {why}"));
                     std::thread::sleep(std::time::Duration::from_secs(12));
                 }
             }
