@@ -552,7 +552,7 @@ pub fn covering_windows() -> Vec<(isize, Cover, Hwnd)> {
     for wh in all_top_level() {
         let h = raw(wh);
         // Cheap questions first: this runs whenever a window moves.
-        if h == fg || is_desktop_or_minimized(h) || cover_of(h).is_none() || !is_app_window(wh) || window_pid(h) == own_pid() {
+        if h == fg || is_desktop_or_minimized(h) || cover_of(h).is_none() || !is_app_window(wh) || window_pid(h) == own_pid() || is_dock_overlay(h) {
             continue;
         }
         // See-through overlays (recording, chat) span the screen without covering it.
@@ -564,10 +564,10 @@ pub fn covering_windows() -> Vec<(isize, Cover, Hwnd)> {
     found
 }
 
-/// Mirage's dock is a see-through window as large as the screen.
+/// Mirage's dock is a see-through window as large as the screen. It is known by its title: its
+/// tool-window style comes and goes for a moment whenever Mirage changes the window.
 fn is_dock_overlay(h: Hwnd) -> bool {
-    let ex = unsafe { GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) } as u32;
-    ex & WS_EX_TOOLWINDOW.0 != 0 && process_exe(window_pid(h)).to_lowercase().ends_with("\\mirage.exe")
+    window_title(h) == crate::mirage::DOCK_TITLE && process_exe(window_pid(h)).to_lowercase().ends_with("\\mirage.exe")
 }
 
 /// A mouse button is held down.

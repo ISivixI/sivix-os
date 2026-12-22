@@ -10,28 +10,22 @@ The first time it runs, an animated setup introduces Sivix OS and asks for style
 
 One on every monitor. It gets out of the way on a monitor where an app is full screen or maximized, and stays away while you use another monitor. Over a maximized app, rest the pointer against the top edge for a moment to bring it back; over a game or a video it stays hidden. To keep it over maximized apps, set `layout.hide_for_maximized` to `false` in `%APPDATA%\SivixOS\config.json` and restart Sivix OS.
 
-## Sivix Files
+## Sivix Files and Sivix Storage
 
-A separate app (`apps/sivix-files` → `SivixFiles.exe`, about 1 MB) that ships inside `SivixOS.exe` and is unpacked to `%LOCALAPPDATA%\SivixOS\SivixFiles.exe`. It is a separate exe so that Mirage can pin it like any app and show a running-dot for it, and so a problem in the file manager can never take the shell down.
+Two separate programs, built from their own source and shipped inside `SivixOS.exe`. They are unpacked to `%LOCALAPPDATA%\SivixOS`.
 
-- Grid and list views; folders are colour-coded by name (Documents blue, Downloads green, Music orange, Pictures purple, Projects red, …); image, video and app thumbnails load in the background.
-- Sidebar: Recent, Starred, Home, the known folders, Trash, and your drives with a free-space bar.
-- Select with click, Ctrl and Shift; arrows, Enter, Backspace, Alt+←/→/↑, F2 rename (in place), Delete (to the Recycle Bin), Ctrl+C/X/V (shared with Explorer's clipboard), Ctrl+L path box, Ctrl+F or just start typing to search, Ctrl+Shift+N new folder, Ctrl+H hidden files, F5.
-- **Remembers your choices** (`%APPDATA%\SivixFiles\settings.txt`): sort key and direction, grid or list, hidden files, and the window's size and maximized state. A **Refresh** button sits next to the path bar (F5 too).
-- Right-click menus, sort by name, modified, size or type, a Properties dialog from Windows, mouse back/forward buttons.
-- Only one window: opening it again (from the dock, or `SivixFiles.exe C:\some\folder`) brings the open one forward.
-- **Three looks, one app.** *Classic* (the default), *Windows style* (a tab strip, address bar, command bar with New, cut, copy, paste, rename and delete, a nav pane and a details list with sortable column headings) and *Glass* (a floating frosted sidebar, translucent tiles and a floating dock). Setup asks which one on its "How should Files look?" page; Settings → Sivix Files changes it any time, and an open Files window switches the next time it is activated. The choice is `files_look` in `%APPDATA%\SivixOS\config.json`. Glass draws its own gradient backdrop rather than using the system blur.
-- **Dock:** the first time Sivix OS starts after setup it swaps Mirage's *File Explorer* favourite for *Files*, once, while Mirage is briefly stopped (the original is saved as `config.json.before-sivixos`). If you pin File Explorer again later it is left alone.
-
-Not included yet: drag and drop, tabs, rubber-band selection, zip handling, tags. It does not watch folders live; it refreshes when you switch back to the window, after your own changes, and on F5.
+- **Sivix Files** (`SivixFiles.exe` 1.0.1) is the file manager. Its themes and layout are in its own options. The first time Sivix OS 1.0 starts it makes sure Files is in the dock: in *File Explorer*'s place, or first. That happens once, so later changes to the dock are left alone (the original is saved as `config.json.before-sivixos`).
+- **Sivix Storage** (`SivixStorage.exe` 1.0.0) shows what takes up space on your drives. It gets a Start menu entry, so the overview's search finds it.
+- `dist/SivixFiles.sha256` and `dist/SivixStorage.sha256` name the exact files that ship. The build stops if a different file is in `dist/`.
+- When a program in the dock is replaced, the dock restarts to show the new one. The icons of Files and Settings are put straight into Mirage's saved icons, because Mirage shows a letter if Windows is slow to read one.
 
 ## Sivix Settings
 
 A separate app (`apps/sivix-settings` → `SivixSettings.exe`, about 1 MB) that ships inside `SivixOS.exe` and is unpacked to `%LOCALAPPDATA%\SivixOS\SivixSettings.exe`, like Files. The catalog and search live in `crates/sivix-settings-core` (no Windows calls, unit-tested).
 
-- **Only Sivix OS and its parts.** Six categories: *Updates*, *Sivix OS* (welcome tour, speed and cleanup, restore the Windows taskbar), *Desktop widgets*, *Windows & motion* (the four drag animations), *Sivix Files* (the three looks, file extensions, hidden files) and *Dock (Mirage)*. Windows' own settings are no longer duplicated here; one row, *Sivix OS → More → Windows Settings*, opens them.
+- **Only Sivix OS and its parts.** Six categories: *Updates*, *Sivix OS* (welcome tour, speed and cleanup, restore the Windows taskbar), *Desktop widgets*, *Windows & motion* (the drag animations), *Sivix Files* (the three looks, file extensions, hidden files) and *Dock (Mirage)*. Windows' own settings are no longer duplicated here; one row, *Sivix OS → More → Windows Settings*, opens them.
 - **Home:** your name, a search box, an update banner and a card for each category.
-- **Updates:** the banner and the *Updates* page check the latest release of `ISivixI/sivix-os` on GitHub when Settings opens. When a newer version exists the banner says so and its button reads *Update*. One click downloads `SivixOS.zip`, checks its SHA-256 against the checksum GitHub lists for the file, unpacks `SivixOS.exe`, stops the running Sivix OS, replaces the installed `SivixOS.exe` with it and starts it again; the new copy unpacks its own Files, Settings and Mirage. It only ever *reads* from GitHub (the API's "latest release" and that release's download) and uses Windows' own `curl.exe` and `tar.exe`. Releases must be tagged with a higher version than the installed one (the version is the workspace `version` in `Cargo.toml`, currently 0.3.2) and carry an asset named `SivixOS.zip`.
+- **Updates:** the banner and the *Updates* page check the latest release of `ISivixI/sivix-os` on GitHub when Settings opens. When a newer version exists the banner says so and its button reads *Update*. One click downloads `SivixOS.zip`, checks its SHA-256 against the checksum GitHub lists for the file, unpacks `SivixOS.exe`, stops the running Sivix OS, replaces the installed `SivixOS.exe` with it and starts it again; the new copy unpacks its own Files, Settings and Mirage. It only ever *reads* from GitHub (the API's "latest release" and that release's download) and uses Windows' own `curl.exe` and `tar.exe`. Releases must be tagged with a higher version than the installed one (the version is the workspace `version` in `Cargo.toml`, currently 1.0.0) and carry an asset named `SivixOS.zip`.
 - **Search:** just start typing, or Ctrl+K. Every word must match a title, description, keyword or category; title matches rank first; Up/Down/Enter open a result. Esc or Alt+← goes back.
 - Only one window: `SivixSettings.exe updates` (a category id) or `SivixSettings.exe search:glass` brings the open one forward on that page.
 - **Dock:** the first time Sivix OS starts it swaps Mirage's *Settings* favourite for Sivix Settings (or adds it after Files if Windows Settings isn't pinned), in the same one-off edit as Files.
@@ -94,12 +88,7 @@ cargo test --workspace              # pure logic: policy, springs, calendar, con
 ```bash
 sudo apt install mingw-w64            # linker config is in .cargo/config.toml
 rustup component add rust-src         # or: rustup target add x86_64-pc-windows-gnu (then drop -Zbuild-std)
-# Files and Settings first: SivixOS.exe embeds dist/SivixFiles.exe and dist/SivixSettings.exe
-for app in sivix-files sivix-settings; do
-  RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=std,panic_abort \
-      --target x86_64-pc-windows-gnu -p $app
-done
-cp target/x86_64-pc-windows-gnu/release/SivixFiles.exe target/x86_64-pc-windows-gnu/release/SivixSettings.exe dist/
+# SivixOS.exe embeds SivixFiles.exe, SivixStorage.exe and SivixSettings.exe: put them in dist/ (see dist/README.md)
 RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=std,panic_abort \
     --target x86_64-pc-windows-gnu -p sivix-shell
 ```
@@ -128,4 +117,4 @@ Log: `%LOCALAPPDATA%\SivixOS\sivix.log`.
 - Adwaita Sans: SIL Open Font License (`assets/fonts/AdwaitaSans-LICENSE.txt`).
 - GNOME is a trademark of the GNOME Foundation. Sivix OS is not affiliated with the GNOME project.
 
-- **Window drag animations.** Pick one in setup (or Settings, under Windows): Lift and glow, Ghost trail, Jelly wobble, Pulse and underglow, or none. A click-through overlay draws around the dragged window, so it works on every app.
+- **Window drag animations.** Pick one in setup (or Settings, under Windows): Wobble, Lean, Comet, or no animation. Wobble and Lean bend a snapshot of the window, taken as the drag starts, that always covers the real one (`crates/sivix-core/src/drag_shape.rs`). Comet draws its streak behind the real window. Each drag's frame times go to the log.

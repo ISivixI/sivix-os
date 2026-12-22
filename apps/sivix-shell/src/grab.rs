@@ -114,6 +114,66 @@ fn capture(hwnd: isize, max_w: u32, max_h: u32) -> Option<Thumb> {
     }
 }
 
+/// A picture of a whole window in its real size, cut to `part` ([left, top, right, bottom]
+/// inside the window). Slow (it can wait for the window's own thread): not for the UI thread.
+pub fn capture_part(hwnd: isize, part: [i32; 4]) -> Option<Thumb> {
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        if !IsWindow(Some(h)).as_bool() || IsIconic(h).as_bool() || IsHungAppWindow(h).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        let (sw, sh) = (r.right - r.left, r.bottom - r.top);
+        let (w, ht) = (part[2] - part[0], part[3] - part[1]);
+        if part[0] < 0 || part[1] < 0 || part[2] > sw || part[3] > sh || w < 8 || ht < 8 {
+            return None;
+        }
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, sw, sh);
+        let old = SelectObject(dc, HGDIOBJ(bmp.0));
+        let painted = PrintWindow(h, dc, PRINT_WINDOW_FLAGS(RENDER_FULL_CONTENT)).as_bool();
+        SelectObject(dc, old);
+        let mut out = None;
+        if painted {
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: sw,
+                    biHeight: -sh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut all = vec![0u8; sw as usize * sh as usize * 4];
+            let lines = GetDIBits(dc, bmp, 0, sh as u32, Some(all.as_mut_ptr() as *mut c_void), &mut info, DIB_RGB_COLORS);
+            if lines == sh {
+                let mut px = Vec::with_capacity(w as usize * ht as usize * 4);
+                for y in part[1]..part[3] {
+                    let at = (y as usize * sw as usize + part[0] as usize) * 4;
+                    px.extend_from_slice(&all[at..at + w as usize * 4]);
+                }
+                let mut blank = true;
+                for p in px.chunks_exact_mut(4) {
+                    blank &= p[0] | p[1] | p[2] == 0;
+                    p[3] = 255;
+                }
+                if !blank {
+                    out = Some(Thumb { hwnd, w: w as u32, h: ht as u32, bgra: px });
+                }
+            }
+        }
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        out
+    }
+}
+
 pub struct Grabber {
     tx: Sender<(isize, u32, u32)>,
     pub done: Arc<Mutex<Vec<Thumb>>>,

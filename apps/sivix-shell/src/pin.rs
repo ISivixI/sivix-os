@@ -10,13 +10,54 @@
 
 use std::path::PathBuf;
 
-use sivix_core::files_pin::{first_run_done, swap_explorer_for_files, Swap};
+use sivix_core::config::Config;
+use sivix_core::files_pin::{first_run_done, pin_files, Swap};
+use sivix_core::mirage_import::with_pin;
 use sivix_core::settings_pin::pin_settings;
 use sivix_core::{
     files_exe_path, files_pin_marker, log, mirage_config_path, mirage_exe_path, settings_exe_path,
     settings_pin_marker,
 };
 use sivix_platform::mirage;
+
+/// Pins an app to the dock, or unpins it. Mirage only reads its pins as it starts and rewrites
+/// them as it runs, so it is closed, its file changed, and started again. Takes a second or
+/// two: not for the UI thread.
+pub fn set_pinned(cfg: &Config, id: &str, name: &str, pin: bool) {
+    let path = mirage_config_path();
+    let read = || std::fs::read_to_string(&path).unwrap_or_default();
+    if with_pin(&read(), id, name, pin).is_none() {
+        return;
+    }
+    if !mirage::close() {
+        log::line("dock: Mirage wouldn't close; its pins stay as they are");
+        return;
+    }
+    // Mirage may have saved on its way out: change what is on disk now.
+    if let Some(text) = with_pin(&read(), id, name, pin) {
+        let tmp = path.with_extension("json.tmp");
+        match std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
+            Ok(()) => log::line(&format!("dock: {name} {}", if pin { "pinned" } else { "unpinned" })),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                log::line(&format!("dock: couldn't save the pins: {e}"));
+            }
+        }
+    }
+    if !crate::start_dock(cfg) {
+        // No dock: at least give the Windows taskbar back.
+        mirage::restore_taskbar(&mirage_exe_path());
+        return;
+    }
+    // Its window appears a moment later, and takes the focus as it does.
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if mirage::dock_window().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            break;
+        }
+    }
+}
 
 struct Job {
     name: &'static str,
@@ -32,7 +73,7 @@ fn jobs() -> Vec<Job> {
         v.push(Job {
             name: "Sivix Files",
             marker: files_pin_marker(),
-            apply: Box::new(move |t| swap_explorer_for_files(t, &exe)),
+            apply: Box::new(move |t| pin_files(t, &exe)),
         });
     }
     let settings = settings_exe_path();

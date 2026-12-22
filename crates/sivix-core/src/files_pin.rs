@@ -35,6 +35,31 @@ pub enum Swap {
     Unreadable,
 }
 
+/// Makes sure Sivix Files is in the dock: in File Explorer's place, or first if File Explorer
+/// isn't there. Already pinned: nothing to do.
+pub fn pin_files(config_json: &str, files_exe: &str) -> Swap {
+    let wanted = format!("path:{files_exe}");
+    if crate::mirage_import::pinned_ids(config_json).iter().any(|id| id.eq_ignore_ascii_case(&wanted)) {
+        return Swap::NothingToReplace;
+    }
+    match swap_explorer_for_files(config_json, files_exe) {
+        Swap::NothingToReplace => {}
+        done => return done,
+    }
+    let Ok(mut root) = serde_json::from_str::<Value>(config_json) else {
+        return Swap::Unreadable;
+    };
+    let Some(pins) = root
+        .as_object_mut()
+        .map(|o| o.entry("pinned").or_insert_with(|| json!([])))
+        .and_then(Value::as_array_mut)
+    else {
+        return Swap::Unreadable;
+    };
+    pins.insert(0, json!({ "id": wanted, "name": "Files" }));
+    serde_json::to_string_pretty(&root).map_or(Swap::Unreadable, Swap::Replaced)
+}
+
 /// Replaces the File Explorer favourite with Sivix Files at the same position. Other
 /// favourites and every other setting are kept, and a second copy of either is dropped.
 pub fn swap_explorer_for_files(config_json: &str, files_exe: &str) -> Swap {
@@ -85,6 +110,26 @@ mod tests {
             .iter()
             .map(|p| (p["id"].as_str().unwrap().into(), p["name"].as_str().unwrap().into()))
             .collect()
+    }
+
+    #[test]
+    fn files_always_ends_up_in_the_dock() {
+        let ids = |s: Swap| match s {
+            Swap::Replaced(t) => pinned(&t).into_iter().map(|p| p.0).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let files = format!("path:{FILES}");
+        // Neither Explorer nor Files: added first, the rest kept.
+        assert_eq!(ids(pin_files(r#"{"pinned":[{"id":"app:Edge","name":"Edge"}]}"#, FILES)), [files.as_str(), "app:Edge"]);
+        assert_eq!(ids(pin_files("{}", FILES)), [files.as_str()]);
+        // Explorer: replaced where it was.
+        let cfg = r#"{"pinned":[{"id":"app:Edge","name":"Edge"},{"id":"app:Microsoft.Windows.Explorer","name":"File Explorer"}]}"#;
+        assert_eq!(ids(pin_files(cfg, FILES)), ["app:Edge", files.as_str()]);
+        // There already, even next to an Explorer pinned on purpose: left alone.
+        let Swap::Replaced(both) = pin_files(cfg, FILES) else { panic!() };
+        let both = crate::mirage_import::with_pin(&both, "app:Microsoft.Windows.Explorer", "File Explorer", true).unwrap();
+        assert_eq!(pin_files(&both, FILES), Swap::NothingToReplace);
+        assert_eq!(pin_files("broken", FILES), Swap::Unreadable);
     }
 
     #[test]

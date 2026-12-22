@@ -6,11 +6,12 @@ pub mod overview;
 pub mod calendar;
 pub mod config;
 pub mod cover;
+pub mod dock_hide;
 pub mod frame_stats;
 pub mod log;
 pub mod drag_fx;
+pub mod drag_shape;
 pub mod update;
-pub mod files_look;
 pub mod files_pin;
 pub mod settings_pin;
 pub mod mirage_import;
@@ -68,10 +69,15 @@ pub fn files_exe_path() -> PathBuf {
     local_dir().join("SivixFiles.exe")
 }
 
-/// Written once Sivix Files has taken File Explorer's place in Mirage's dock, so a user
-/// who later pins File Explorer again isn't overruled on every start.
+/// Where the bundled Sivix Storage app is unpacked.
+pub fn storage_exe_path() -> PathBuf {
+    local_dir().join("SivixStorage.exe")
+}
+
+/// Written once Sivix Files is in Mirage's dock, so a user who later changes the dock isn't
+/// overruled on every start. (The second one: the new Sivix Files of 1.0 is pinned again.)
 pub fn files_pin_marker() -> PathBuf {
-    local_dir().join("files-pinned")
+    local_dir().join("files-pinned-2")
 }
 
 /// Mirage's own config (read to import dock favourites; edited once, while Mirage isn't

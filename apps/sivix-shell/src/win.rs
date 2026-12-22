@@ -44,6 +44,9 @@ pub const WM_OPEN_LINUX: u32 = WM_APP + 13;
 /// Linux menu worker finished: wParam 0/1 = start failed/ok, 2/3 = pause ok/failed, 4/5 = not running/running.
 pub const WM_LINUX_POWER: u32 = WM_APP + 14;
 
+/// The dock is back after its pins changed (see `pin::set_pinned`).
+pub const WM_DOCK_PINS: u32 = WM_APP + 15;
+
 pub const TIMER_CLOCK: usize = 1;
 pub const TIMER_WINDOWS: usize = 2;
 pub const TIMER_DISPLAY: usize = 3;
@@ -59,6 +62,8 @@ pub const TIMER_DRAGFX: usize = 9;
 pub const TIMER_LINUXBAR: usize = 10;
 /// While a maximized app hides the bar: is the pointer resting against the top edge?
 pub const TIMER_EDGE: usize = 11;
+/// While Launchpad or a dock menu keeps the dock up: is it still open?
+pub const TIMER_DOCK: usize = 12;
 
 const CLASS: PCWSTR = w!("SivixShellSurface");
 
@@ -278,12 +283,19 @@ impl Surface {
         }
     }
 
-    /// Moves without resizing or restacking: the cheap call, for every frame.
-    pub fn move_to(&mut self, x: i32, y: i32) {
-        let (w, h) = (self.w(), self.h());
-        self.rect = [x, y, x + w, y + h];
+    /// Shows the window at `r`, right behind `front`, or in front of everything.
+    pub fn show_behind(&mut self, r: [i32; 4], front: Option<HWND>) {
+        self.rect = r;
         unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(front.unwrap_or(HWND_TOPMOST)),
+                r[0],
+                r[1],
+                r[2] - r[0],
+                r[3] - r[1],
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
     }
 
@@ -337,92 +349,6 @@ impl Surface {
         };
         unsafe {
             let _ = TrackMouseEvent(&mut t);
-        }
-    }
-}
-
-/// A topmost, click-through window with no content of its own, for DWM live window
-/// copies (thumbnails). It draws nothing itself, so everything outside the copies is
-/// see-through, and the mouse passes through it to whatever is underneath.
-pub struct CopyHost {
-    pub hwnd: HWND,
-    pub rect: [i32; 4],
-}
-
-impl CopyHost {
-    pub fn create(title: &str) -> windows::core::Result<Self> {
-        unsafe {
-            let ex = WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_TOOLWINDOW
-                | WS_EX_TOPMOST
-                | WS_EX_NOACTIVATE
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT;
-            let r = [0, 0, 64, 64];
-            let hwnd = CreateWindowExW(
-                ex,
-                CLASS,
-                &windows::core::HSTRING::from(title),
-                WS_POPUP,
-                r[0],
-                r[1],
-                r[2] - r[0],
-                r[3] - r[1],
-                None,
-                None,
-                GetModuleHandleW(None).ok().map(|m| m.into()),
-                None,
-            )?;
-            let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
-            sys::style_overlay_window(sys::raw(hwnd), true);
-            let on: i32 = 1;
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const i32 as *const _, 4);
-            Ok(Self { hwnd, rect: r })
-        }
-    }
-
-    /// Moves without resizing or restacking: the cheap call, for every frame.
-    pub fn move_to(&mut self, x: i32, y: i32) {
-        let (w, h) = (self.rect[2] - self.rect[0], self.rect[3] - self.rect[1]);
-        self.rect = [x, y, x + w, y + h];
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-        }
-    }
-
-    /// Moves, sizes and puts the window on top (or just under `above`).
-    pub fn place(&mut self, r: [i32; 4], above: Option<HWND>) {
-        self.rect = r;
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(above.unwrap_or(HWND_TOPMOST)),
-                r[0],
-                r[1],
-                r[2] - r[0],
-                r[3] - r[1],
-                SWP_NOACTIVATE,
-            );
-        }
-    }
-
-    pub fn show(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-
-    pub fn hide(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-    }
-}
-
-impl Drop for CopyHost {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
         }
     }
 }

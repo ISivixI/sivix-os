@@ -84,6 +84,11 @@ pub struct Shell {
     status_key: Vec<&'static str>,
     /// Floating "Switch to Windows" button over the Linux desktop.
     linux_pill: Option<crate::linux::Pill>,
+    /// Keeps Mirage's dock to the overview. `None`: the dock is always shown.
+    dock_hide: Option<crate::dockhide::DockHide>,
+    /// The dock is restarting with changed pins; its window taking the focus as it opens
+    /// doesn't close the overview.
+    dock_restarting: bool,
 }
 
 fn palette_for(cfg: &Config, system_dark: bool) -> Palette {
@@ -179,7 +184,10 @@ impl Shell {
             dragfx: None,
             status_key: Vec::new(),
             linux_pill: None,
+            dock_hide: None,
+            dock_restarting: false,
         };
+        shell.dock_hide = crate::dockhide::wanted(&shell.cfg).then(Default::default);
         shell.register_notifications();
         shell.show_bars();
         if let Some(d) = &mut shell.dash {
@@ -336,6 +344,16 @@ impl Shell {
         if let Some(w) = &mut self.widgets {
             moving |= w.step(dt);
         }
+        if let Some(d) = &mut self.dock_hide {
+            if d.moving() {
+                moving |= d.step(dt);
+                d.place(&self.monitors);
+            }
+        }
+        // Opening the overview, or clicking it, puts it in front of the dock.
+        if let Some(a) = self.activities.as_ref().filter(|a| a.is_open()) {
+            sivix_platform::mirage::raise_dock_over(a.surf.hwnd);
+        }
         if let Some(d) = &mut self.dragfx {
             moving |= d.tick(&self.gpu);
         }
@@ -358,6 +376,10 @@ impl Shell {
     pub fn handle(&mut self, h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if h == self.msg {
             return self.handle_msg_window(msg, wp, lp);
+        }
+        if msg == WM_DPICHANGED && self.dragfx.as_ref().is_some_and(|d| d.owns(h)) {
+            // It covers every monitor and works in physical pixels: nothing to rebuild.
+            return Some(LRESULT(0));
         }
         if msg == WM_DPICHANGED {
             // A monitor's scale changed: rebuild once things settle.
@@ -443,6 +465,13 @@ impl Shell {
             WM_TIMER => self.on_timer(wp.0),
             WM_HOTKEY if wp.0 as i32 == HOTKEY_OVERLAY => self.toggle_overlay(),
             WM_SUPER => self.toggle_activities(),
+            WM_DOCK_PINS => {
+                self.dock_restarting = false;
+                self.update_dock();
+                if let Some(a) = self.activities.as_ref().filter(|a| a.is_open()) {
+                    sys::activate(sys::raw(a.surf.hwnd));
+                }
+            }
             WM_LINUX => self.on_linux_result(wp.0 != 0),
             WM_LINUX_POWER => self.on_linux_power(wp.0),
             WM_OPEN_LINUX => self.open_linux(),
@@ -1173,7 +1202,7 @@ impl Shell {
         let loaded = self.catalog.is_loaded();
         let tiles = self.app_tiles();
         let Some(a) = &mut self.activities else { return };
-        a.open(&self.gpu, &self.pal, &mon, bar_bottom, wins, tiles, loaded, prev);
+        a.open(&self.gpu, &self.pal, &mon, bar_bottom, crate::dockhide::height_in_overview(), wins, tiles, loaded, prev);
         for b in &mut self.bars {
             b.set_active(None);
         }
@@ -1181,6 +1210,7 @@ impl Shell {
             b.set_active(Some(Part::Activities));
         }
         self.place_bars();
+        self.update_dock();
         self.request_activity_assets();
         self.kick();
     }
@@ -1222,6 +1252,53 @@ impl Shell {
         self.request_activity_assets();
     }
 
+    /// The menu of an app in the overview.
+    fn app_menu(&mut self, id: String, name: String) {
+        let Some(a) = &self.activities else { return };
+        let owner = sys::raw(a.surf.hwnd);
+        let (x, y) = sys::cursor_pos();
+        let pinned = sivix_core::mirage_import::pinned_ids_from_disk().contains(&id);
+        let busy = self.dock_restarting;
+        win::after(move || {
+            let mut items = vec![MenuItem::item(1, "Open")];
+            if !busy {
+                items.push(MenuItem::item(2, if pinned { "Unpin from Dock" } else { "Pin to Dock" }));
+            }
+            let choice = sys::popup_menu(owner, &items, x, y, false);
+            win::with_shell(|s| match choice {
+                Some(1) => {
+                    s.close_activities(false);
+                    apps::launch(&id);
+                }
+                Some(2) => {
+                    s.dock_restarting = true;
+                    let (cfg, msg) = (s.cfg.clone(), sys::raw(s.msg));
+                    std::thread::spawn(move || {
+                        crate::pin::set_pinned(&cfg, &id, &name, !pinned);
+                        win::post(sys::hwnd(msg), WM_DOCK_PINS);
+                    });
+                }
+                _ => {}
+            });
+        });
+    }
+
+    /// Mirage's dock comes and goes with the overview.
+    fn update_dock(&mut self) {
+        let overview = self.activities.as_ref().is_some_and(|a| a.is_open());
+        let Some(d) = &mut self.dock_hide else { return };
+        let moving = d.update(overview);
+        if !moving {
+            d.place(&self.monitors);
+        }
+        if d.is_shown() && !overview {
+            win::set_timer(self.msg, TIMER_DOCK, 100);
+        } else {
+            win::kill_timer(self.msg, TIMER_DOCK);
+        }
+        self.kick_if(moving);
+    }
+
     fn close_activities(&mut self, restore_focus: bool) {
         let Some(a) = &mut self.activities else { return };
         if !a.is_open() {
@@ -1232,6 +1309,7 @@ impl Shell {
             b.set_active(None);
         }
         self.place_bars();
+        self.update_dock();
         self.kick_if(s);
         self.kick();
     }
@@ -1254,6 +1332,7 @@ impl Shell {
                 WM_MOUSELEAVE => a.on_leave(&self.gpu),
                 WM_LBUTTONDOWN => a.on_down(x, y),
                 WM_LBUTTONUP => act = a.on_up(&self.gpu, x, y),
+                WM_RBUTTONUP => act = a.on_right_up(x, y),
                 WM_MOUSEWHEEL => {
                     let notches = ((wp.0 >> 16) & 0xffff) as u16 as i16 as f32 / 120.0;
                     a.on_wheel(notches);
@@ -1283,8 +1362,9 @@ impl Shell {
                 self.close_activities(false);
                 apps::launch(&id);
             }
+            Act::AppMenu(id, name) => self.app_menu(id, name),
         }
-        if deactivated {
+        if deactivated && !self.dock_restarting {
             self.close_activities(false);
         }
         self.kick();
@@ -1348,7 +1428,7 @@ impl Shell {
             }
             Some(widgets::Click::Moved(id, pos)) => {
                 self.cfg.widgets.positions.insert(id.to_string(), pos);
-                self.cfg.adopt_files_look();
+                self.cfg.adopt_settings();
                 self.cfg.save();
                 self.commit();
             }
@@ -1471,7 +1551,7 @@ impl Shell {
         } else {
             favs.push(id.to_string());
         }
-        self.cfg.adopt_files_look();
+        self.cfg.adopt_settings();
         self.cfg.save();
         self.refresh_dash_items();
         self.commit();
@@ -1660,7 +1740,7 @@ impl Shell {
         }
         self.cfg.dash.favorites = favs;
         self.cfg.dash.favorites_seeded = true;
-        self.cfg.adopt_files_look();
+        self.cfg.adopt_settings();
         self.cfg.save();
     }
 
@@ -1673,14 +1753,16 @@ impl Shell {
                     w.restack();
                 }
                 self.update_fullscreen();
+                self.update_dock();
                 self.update_dash_visibility();
                 win::set_timer(self.msg, TIMER_WINDOWS, 60);
             }
             winevents::KIND_GEOMETRY => {
                 if let Some(d) = self.dragfx.as_mut().filter(|d| d.active()) {
                     // Mid-drag: just follow the window; the rest waits for the drop.
-                    d.moved(hwnd);
-                    self.commit();
+                    if d.moved(hwnd) {
+                        self.commit();
+                    }
                     return;
                 }
                 self.update_fullscreen();
@@ -1801,9 +1883,11 @@ impl Shell {
             TIMER_CLOCK => self.tick_clock(),
             TIMER_FULLSCREEN => {
                 self.update_fullscreen();
+                self.update_dock();
                 self.update_linux_pill();
             }
             TIMER_EDGE => self.check_top_edge(),
+            TIMER_DOCK => self.update_dock(),
             TIMER_LINUXBAR => crate::linux::hide_connection_bar(),
             TIMER_DRAGFX => {
                 let live = self.dragfx.as_mut().is_some_and(|d| d.tick(&self.gpu));
@@ -1815,6 +1899,7 @@ impl Shell {
             TIMER_WINDOWS => {
                 win::kill_timer(self.msg, TIMER_WINDOWS);
                 self.refresh_dash_items();
+                self.update_dock();
             }
             TIMER_DISPLAY => {
                 win::kill_timer(self.msg, TIMER_DISPLAY);
@@ -1942,6 +2027,7 @@ impl Shell {
             self.refresh_dash_items();
         }
         self.start_widgets();
+        self.update_dock();
         self.linux_pill = None;
         self.ensure_linux_pill();
         if self.overlay.is_some() {
@@ -1958,6 +2044,9 @@ impl Shell {
     pub fn quit(&mut self, code: i32) {
         if self.owns_taskbar && code == EXIT_CLEAN {
             taskbar::restore(&mut self.cfg);
+        }
+        if self.dock_hide.take().is_some() && code == EXIT_CLEAN {
+            sivix_platform::mirage::show_dock();
         }
         self.close_popovers();
         self.activities = None;

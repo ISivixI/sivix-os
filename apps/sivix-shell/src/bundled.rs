@@ -16,6 +16,11 @@ static FILES_EXE: &[u8] = include_bytes!("../../../dist/SivixFiles.exe");
 #[cfg(not(sivix_embed_files))]
 static FILES_EXE: &[u8] = &[];
 
+#[cfg(sivix_embed_storage)]
+static STORAGE_EXE: &[u8] = include_bytes!("../../../dist/SivixStorage.exe");
+#[cfg(not(sivix_embed_storage))]
+static STORAGE_EXE: &[u8] = &[];
+
 #[cfg(sivix_embed_settings)]
 static SETTINGS_EXE: &[u8] = include_bytes!("../../../dist/SivixSettings.exe");
 #[cfg(not(sivix_embed_settings))]
@@ -42,11 +47,15 @@ fn close_running(class: &str, label: &str) {
 }
 
 /// Unpacks one of the apps that ship inside SivixOS.exe, replacing an older copy.
-/// Returns true if a copy is on disk afterwards.
+/// Returns true if a copy is on disk afterwards. `class` is empty for an app that allows
+/// several windows: those already open just stay the old version.
 fn unpack(bytes: &[u8], dest: std::path::PathBuf, label: &str, class: &str) -> bool {
     if bytes.is_empty() {
         return dest.exists();
     }
+    let old = dest.with_extension("exe.old");
+    // Left over if the old copy was still running when it was replaced.
+    let _ = std::fs::remove_file(&old);
     let want = hash::sha256_hex(bytes).unwrap_or_default();
     if dest.exists() && hash::file_sha256_hex(&dest).unwrap_or_default().eq_ignore_ascii_case(&want) {
         return true;
@@ -55,19 +64,22 @@ fn unpack(bytes: &[u8], dest: std::path::PathBuf, label: &str, class: &str) -> b
         return false;
     };
     let _ = std::fs::create_dir_all(dir);
-    if dest.exists() {
+    let update = dest.exists();
+    if update && !class.is_empty() {
         close_running(class, label);
     }
     // A running exe can be renamed but not overwritten: move the old one aside first.
     if dest.exists() {
-        let old = dest.with_extension("exe.old");
-        let _ = std::fs::remove_file(&old);
         let _ = std::fs::rename(&dest, &old);
     }
     let tmp = dest.with_extension("exe.tmp");
     match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &dest)) {
         Ok(()) => {
             log::line(&format!("bundled: unpacked {label}"));
+            let _ = std::fs::remove_file(&old);
+            if update {
+                forget_icon(&dest);
+            }
             true
         }
         Err(e) => {
@@ -78,12 +90,96 @@ fn unpack(bytes: &[u8], dest: std::path::PathBuf, label: &str, class: &str) -> b
     }
 }
 
+/// The pictures Mirage keeps of a program's icon. They are named after its path and size (see
+/// `cache_file` and `icon_pixels` in Mirage's source), and never looked at again once there.
+fn saved_icons(exe: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
+    let dir = std::path::PathBuf::from(base).join("Mirage").join("icon-cache");
+    let path = exe.to_string_lossy().to_lowercase();
+    [128i32, 256]
+        .into_iter()
+        .map(|size| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut h);
+            size.hash(&mut h);
+            dir.join(format!("{:016x}.png", h.finish()))
+        })
+        .collect()
+}
+
+/// A replaced program would keep its old icon: remove the saved ones.
+fn forget_icon(exe: &std::path::Path) {
+    ICONS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // Windows keeps its own copy of the icon as well.
+    sivix_platform::shell::file_changed(exe);
+    for f in saved_icons(exe) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+/// Saves a program's icon where Mirage looks first. Mirage gives Windows four seconds to read
+/// an icon and otherwise shows a letter until it is restarted, and a program that has just
+/// been unpacked can take longer than that (virus scanners look at it first).
+fn save_icon(exe: &std::path::Path, png: &[u8]) {
+    for f in saved_icons(exe) {
+        if std::fs::read(&f).is_ok_and(|b| b == png) {
+            continue;
+        }
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match std::fs::write(&f, png) {
+            Ok(()) => ICONS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => log::line(&format!("bundled: couldn't save an icon for the dock: {e}")),
+        }
+    }
+}
+
+static ICONS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An icon in the dock changed: a dock that is already running still shows the old one.
+pub fn icons_changed() -> bool {
+    ICONS_CHANGED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Unpacks Sivix Storage and puts it in the Start menu's app list, which is where the
+/// overview's search and Mirage's Launchpad find apps.
+pub fn ensure_storage_installed() -> bool {
+    let exe = sivix_core::storage_exe_path();
+    if !unpack(STORAGE_EXE, exe.clone(), "Sivix Storage", "") {
+        return false;
+    }
+    if let Some(link) = storage_shortcut().filter(|l| !l.exists()) {
+        sivix_platform::shell::com_init();
+        if let Err(e) = sivix_platform::shell::create_link(&link, &exe, "See what takes up space on your drives") {
+            log::line(&format!("bundled: no Start menu entry for Sivix Storage: {e}"));
+        }
+    }
+    true
+}
+
+pub fn storage_shortcut() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Sivix Storage.lnk"))
+}
+
 pub fn ensure_files_installed() -> bool {
-    unpack(FILES_EXE, sivix_core::files_exe_path(), "Sivix Files", "SivixFilesWindow")
+    let exe = sivix_core::files_exe_path();
+    let ok = unpack(FILES_EXE, exe.clone(), "Sivix Files", "SivixFilesWindow");
+    if ok {
+        save_icon(&exe, include_bytes!("../../../assets/sivixfiles-256.png"));
+    }
+    ok
 }
 
 pub fn ensure_settings_installed() -> bool {
-    unpack(SETTINGS_EXE, sivix_core::settings_exe_path(), "Sivix Settings", "SivixSettingsWindow")
+    let exe = sivix_core::settings_exe_path();
+    let ok = unpack(SETTINGS_EXE, exe.clone(), "Sivix Settings", "SivixSettingsWindow");
+    if ok {
+        save_icon(&exe, include_bytes!("../../../assets/sivixsettings-256.png"));
+    }
+    ok
 }
 
 /// Makes sure the pinned Mirage is on disk. Returns true if a verified copy is in place.

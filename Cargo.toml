@@ -12,13 +12,12 @@ members = [
     "crates/sivix-dualboot",
     "apps/sivix-shell",
     "apps/sivix-linux-agent",
-    "apps/sivix-files",
     "apps/sivix-settings",
     # M4: apps/sivix-settings
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"

@@ -76,6 +76,7 @@ pub fn run() {
             }
         }
         if !d.restart_shell {
+            mirage::show_dock();
             break;
         }
         std::thread::sleep(Duration::from_millis(300));

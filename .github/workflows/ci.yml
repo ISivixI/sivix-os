@@ -12,25 +12,18 @@ jobs:
         with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p sivix-files -p sivix-settings
-      - name: Stage companion executables
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/SivixFiles.exe dist/SivixFiles.exe
-          Copy-Item target/release/SivixSettings.exe dist/SivixSettings.exe
+      - run: cargo build --release --locked -p sivix-settings
       - run: cargo build --release --locked -p sivix-shell
       - name: Binary size
         shell: pwsh
         run: |
           $f = Get-Item target\release\SivixOS.exe
-          "SivixOS.exe: {0:N2} MB (test build; Mirage is not bundled)" -f ($f.Length / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          "SivixOS.exe: {0:N2} MB (test build; Mirage, Files, Storage and Settings are not bundled)" -f ($f.Length / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         with:
           name: sivix-windows-test
           path: |
             target/release/SivixOS.exe
-            target/release/SivixFiles.exe
             target/release/SivixSettings.exe
       - name: Test the guarded native installer lab feature
         run: cargo test --locked -p sivix-dualboot --features native-vm-lab
@@ -49,7 +42,6 @@ jobs:
           name: sivix-hyperv-fedora-install-lab
           path: |
             target/release/SivixOS.exe
-            target/release/SivixFiles.exe
             target/release/SivixSettings.exe
             target/release/sivix-agent
   linux-agent:

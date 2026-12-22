@@ -23,10 +23,10 @@ mod bundled;
 mod calendar;
 mod carousel;
 mod dash;
+mod dockhide;
 mod dragfx;
 mod dragfx_preview;
 mod dualboot;
-mod files_preview;
 mod firstrun;
 mod grab;
 mod kbhook;
@@ -86,6 +86,34 @@ fn keep_dock_visible() {
     if let Ok(text) = serde_json::to_string_pretty(&v) {
         let _ = std::fs::write(&path, text);
         log::line("mirage: dock set to stay visible (auto-hide and hide-when-maximized off)");
+    }
+}
+
+/// Starts the packaged Mirage in the user's colours. False if it couldn't be started.
+pub(crate) fn start_dock(cfg: &Config) -> bool {
+    let accent =
+        sivix_theme::accent_by_name(&format!("{:?}", cfg.appearance.accent).to_lowercase())
+            .to_hex();
+    let theme = match cfg.appearance.style {
+        sivix_core::config::StyleMode::FollowSystem => "auto",
+        sivix_core::config::StyleMode::Light => "light",
+        sivix_core::config::StyleMode::Dark => "dark",
+    };
+    let args = mirage::MirageArgs {
+        managed_by: "sivix-os",
+        skip_setup: true,
+        accent,
+        theme,
+    };
+    match mirage::launch(&sivix_core::mirage_exe_path(), MIRAGE_SHA256, &args) {
+        Ok(r) => {
+            log::line(&format!("mirage: {r:?}"));
+            true
+        }
+        Err(e) => {
+            log::line(&format!("mirage unavailable ({e:?}): {}", e.friendly()));
+            false
+        }
     }
 }
 
@@ -342,6 +370,10 @@ fn restore_everything() {
     let mut cfg = Config::load();
     taskbar::restore(&mut cfg);
     mirage::close_and_restore(&sivix_core::mirage_exe_path());
+    dockhide::apply_reserved_space(&mut cfg, false);
+    if let Some(link) = bundled::storage_shortcut() {
+        let _ = std::fs::remove_file(link);
+    }
     // Put the user's own wallpaper back if setup replaced it.
     if cfg.appearance.wallpaper.is_some() {
         winshell::com_init();
@@ -580,32 +612,22 @@ fn run_shell() -> i32 {
         cfg.dock_visible_applied = true;
         cfg.save();
     }
+    let hide_dock = dockhide::wanted(&cfg);
+    dockhide::apply_reserved_space(&mut cfg, hide_dock);
     // Sivix Files and Sivix Settings take File Explorer's and Windows Settings' places in
     // the dock (once, while Mirage is stopped).
     remember_own_path();
     let files_ok = bundled::ensure_files_installed();
     let settings_ok = bundled::ensure_settings_installed();
+    bundled::ensure_storage_installed();
+    if bundled::icons_changed() && mirage::is_running() {
+        log::line("dock: restarting so replaced apps show their new icons");
+        mirage::close_and_restore(&packaged);
+    }
     if files_ok || settings_ok {
         pin::pin_apps_once();
     }
-    let accent =
-        sivix_theme::accent_by_name(&format!("{:?}", cfg.appearance.accent).to_lowercase())
-            .to_hex();
-    let theme = match cfg.appearance.style {
-        sivix_core::config::StyleMode::FollowSystem => "auto",
-        sivix_core::config::StyleMode::Light => "light",
-        sivix_core::config::StyleMode::Dark => "dark",
-    };
-    let args = mirage::MirageArgs {
-        managed_by: "sivix-os",
-        skip_setup: true,
-        accent,
-        theme,
-    };
-    match mirage::launch(&sivix_core::mirage_exe_path(), MIRAGE_SHA256, &args) {
-        Ok(r) => log::line(&format!("mirage: {r:?}")),
-        Err(e) => log::line(&format!("mirage unavailable ({e:?}): {}", e.friendly())),
-    }
+    start_dock(&cfg);
 
     win::register_class();
     match shell::Shell::new(cfg.clone(), false, false) {

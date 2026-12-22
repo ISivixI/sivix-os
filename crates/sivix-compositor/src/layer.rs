@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1DeviceContext;
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionRectangleClip, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
     IDCompositionVisual3, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
+    DCOMPOSITION_BORDER_MODE_SOFT, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_LAYER,
     DCOMPOSITION_OPACITY_MODE_MULTIPLY,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -151,6 +151,33 @@ impl Layer {
         };
         unsafe {
             let _ = self.visual.SetTransform2(&m);
+        }
+    }
+
+    /// Slants and stretches this layer: its own top-left corner lands on (x, y), one pixel
+    /// across becomes `sx` across, one pixel down becomes `sy` down and `slant` across.
+    pub fn set_slant(&mut self, x: f32, y: f32, sx: f32, sy: f32, slant: f32) {
+        let m = Matrix4x4 {
+            m11: sx,
+            m21: slant,
+            m22: sy,
+            m33: 1.0,
+            m44: 1.0,
+            m41: x,
+            m42: y,
+            ..Default::default()
+        };
+        // `set_scale` compares with this; a slanted layer is never equal to a plain scale.
+        self.scale = (f32::NAN, f32::NAN, 0.0, 0.0);
+        unsafe {
+            let _ = self.visual.SetTransform2(&m);
+        }
+    }
+
+    /// Smooth edges for a layer that is slanted.
+    pub fn set_soft_edges(&self) {
+        unsafe {
+            let _ = self.visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT);
         }
     }
 

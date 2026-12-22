@@ -32,7 +32,11 @@ const SEARCH_PAD: f32 = 34.0;
 const BLINK: f32 = 0.53;
 const SIDE: f32 = 64.0;
 const TOP: f32 = 104.0;
+/// Room under the content for the apps button, on a screen without a dock.
 const BOTTOM: f32 = 150.0;
+/// From the content down to the apps button, and from the button down to the dock.
+const BTN_ABOVE: f32 = 40.0;
+const BTN_BELOW: f32 = 16.0;
 const CAPTION_H: f32 = 34.0;
 const TILE_W: f32 = 148.0;
 const TILE_H: f32 = 132.0;
@@ -79,6 +83,8 @@ pub enum Act {
     Activate(isize),
     CloseWindow(isize),
     Launch(String),
+    /// An app was right-clicked: its id and name.
+    AppMenu(String, String),
 }
 
 struct Pix {
@@ -109,6 +115,8 @@ struct State {
     /// Logical size of the surface.
     lw: f32,
     lh: f32,
+    /// Room kept free under the content: the apps button and the dock.
+    bottom: f32,
     open: bool,
     t: Animated,
     scroll: Animated,
@@ -159,6 +167,7 @@ impl Activities {
                 scale: 1.0,
                 lw: 1.0,
                 lh: 1.0,
+                bottom: BOTTOM,
                 open: false,
                 t: Animated::ease(0.0, durations::OVERVIEW),
                 scroll: Animated::ease(0.0, 140.0),
@@ -206,6 +215,7 @@ impl Activities {
         pal: &Palette,
         mon: &MonitorInfo,
         bar_bottom: i32,
+        dock_height: f32,
         windows: Vec<WinCard>,
         apps: Vec<AppTile>,
         apps_loaded: bool,
@@ -219,6 +229,7 @@ impl Activities {
         let (pw, ph) = (r[2] - r[0], r[3] - r[1]);
         s.lw = pw as f32 / mon.scale;
         s.lh = ph as f32 / mon.scale;
+        s.bottom = (dock_height + BTN_BELOW + BTN + BTN_ABOVE).max(BOTTOM);
         s.accent = pal.accent;
         s.dark = pal.dark;
         s.query.clear();
@@ -467,6 +478,15 @@ impl Activities {
         act
     }
 
+    /// Only apps have a menu.
+    pub fn on_right_up(&self, x: i32, y: i32) -> Act {
+        let sc = self.s.scale;
+        match self.s.hit_at(x as f32 / sc, y as f32 / sc) {
+            Some(Hit::App(i)) => Act::AppMenu(self.s.apps[i].id.clone(), self.s.apps[i].name.clone()),
+            _ => Act::None,
+        }
+    }
+
     pub fn on_wheel(&mut self, notches: f32) {
         let max = self.s.max_scroll();
         self.s.scroll_target = (self.s.scroll_target - notches * 90.0).clamp(0.0, max);
@@ -560,11 +580,11 @@ impl State {
     }
 
     fn area(&self) -> Rect {
-        Rect::new(SIDE, TOP, (self.lw - SIDE * 2.0).max(100.0), (self.lh - TOP - BOTTOM).max(100.0))
+        Rect::new(SIDE, TOP, (self.lw - SIDE * 2.0).max(100.0), (self.lh - TOP - self.bottom).max(100.0))
     }
 
     fn toggle_rect(&self) -> Rect {
-        Rect::new((self.lw - BTN) / 2.0, self.lh - BOTTOM + 40.0, BTN, BTN)
+        Rect::new((self.lw - BTN) / 2.0, self.lh - self.bottom + BTN_ABOVE, BTN, BTN)
     }
 
     /// The search pill, with a little slack so a click on its edge counts.

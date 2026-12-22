@@ -53,4 +53,5 @@ features = [
 ]
 
 [build-dependencies]
+sha2 = "0.10"
 winresource = "0.1"

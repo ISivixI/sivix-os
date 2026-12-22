@@ -10,8 +10,7 @@ Mirage is the only taskbar. Update both files whenever you ship a new Mirage:
 Current value: the Mirage 0.1.8 release build (16366080 bytes).
 `dist/mirage.exe` is not in the source zip (16 MB): copy it in before building.
 
-`dist/SivixFiles.exe` is the same idea for the Sivix Files app: build `-p sivix-files`, copy
-the result here, then build `-p sivix-shell` so it is embedded (it is not in the source zip).
-
-`dist/SivixSettings.exe` likewise: build `-p sivix-settings`, copy the result here, then build
-`-p sivix-shell` (it is not in the source zip).
+`SivixFiles.exe`, `SivixStorage.exe` and `SivixSettings.exe` are built elsewhere. Copy them here before
+building `-p sivix-shell`; each must match its `.sha256` file, so update both when you ship a new one.
+The Settings that ships is newer than `apps/sivix-settings` in this repository. It was built as 0.3.6; the version in
+the file was changed to 1.0.0, because it compares that with the latest release to decide whether there is an update.

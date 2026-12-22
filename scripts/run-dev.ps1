@@ -7,11 +7,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    # Files and Settings first: SivixOS.exe embeds them from dist\.
-    cargo build --release -p sivix-files
-    Copy-Item "target\release\SivixFiles.exe" "dist\SivixFiles.exe" -Force
-    cargo build --release -p sivix-settings
-    Copy-Item "target\release\SivixSettings.exe" "dist\SivixSettings.exe" -Force
+    # SivixFiles.exe, SivixStorage.exe and SivixSettings.exe must be in dist\ already: they are embedded.
     cargo build --release -p sivix-shell
     $dest = Join-Path $env:LOCALAPPDATA "SivixOS"
     New-Item -ItemType Directory -Force -Path "$dest\fonts" | Out-Null

@@ -29,24 +29,30 @@ fn main() {
         println!("cargo:warning=no dist/mirage.exe; Mirage won't be bundled in this build");
     }
 
-    // Sivix Files (apps/sivix-files) rides along the same way.
-    let files_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/SivixFiles.exe");
-    println!("cargo:rerun-if-changed={}", files_exe.display());
+    // Sivix Files, Storage and Settings are built elsewhere and ride along the same way. Only the
+    // exact files named by their .sha256 are taken, so an old copy can't slip in.
     println!("cargo:rustc-check-cfg=cfg(sivix_embed_files)");
-    if files_exe.exists() {
-        println!("cargo:rustc-cfg=sivix_embed_files");
-    } else {
-        println!("cargo:warning=no dist/SivixFiles.exe; Sivix Files won't be bundled in this build");
-    }
-
-    // Sivix Settings (apps/sivix-settings) too.
-    let settings_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/SivixSettings.exe");
-    println!("cargo:rerun-if-changed={}", settings_exe.display());
+    println!("cargo:rustc-check-cfg=cfg(sivix_embed_storage)");
     println!("cargo:rustc-check-cfg=cfg(sivix_embed_settings)");
-    if settings_exe.exists() {
-        println!("cargo:rustc-cfg=sivix_embed_settings");
-    } else {
-        println!("cargo:warning=no dist/SivixSettings.exe; Sivix Settings won't be bundled in this build");
+    for (name, cfg) in [
+        ("SivixFiles", "sivix_embed_files"),
+        ("SivixStorage", "sivix_embed_storage"),
+        ("SivixSettings", "sivix_embed_settings"),
+    ] {
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+        let (exe, sum) = (dist.join(format!("{name}.exe")), dist.join(format!("{name}.sha256")));
+        println!("cargo:rerun-if-changed={}", exe.display());
+        println!("cargo:rerun-if-changed={}", sum.display());
+        let Ok(bytes) = std::fs::read(&exe) else {
+            println!("cargo:warning=no dist/{name}.exe; it won't be bundled in this build");
+            continue;
+        };
+        let want = std::fs::read_to_string(&sum).unwrap_or_default();
+        if sha256(&bytes) == want.trim() {
+            println!("cargo:rustc-cfg={cfg}");
+        } else {
+            panic!("dist/{name}.exe is not the file named by dist/{name}.sha256");
+        }
     }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -87,4 +93,9 @@ fn main() {
     if let Err(e) = res.compile() {
         println!("cargo:warning=could not embed the manifest: {e}");
     }
+}
+
+fn sha256(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }

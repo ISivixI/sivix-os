@@ -1,223 +1,199 @@
 //! The animation of an app window while it is dragged (chosen in setup).
 //!
-//! Windows draws other apps' pixels, so their real window can't be bent or scaled. What
-//! we can do is show a *live copy* of it (a DWM thumbnail, the same thing Alt+Tab uses)
-//! in a click-through window on top, and animate that copy: it lifts and grows, leaves
-//! fading copies behind, stretches and wobbles, or pops. The copy always covers the real
-//! window, so what you see is the window itself moving. A soft shadow and, for Pulse, a
-//! ring and underglow are drawn with DirectComposition in a second window just below.
+//! Everything is drawn by DirectComposition in one see-through, click-through window that
+//! covers every monitor and never moves during a drag. A frame is a handful of property
+//! changes sent to the compositor in a single commit, so all parts move together.
+//!
+//! * Comet draws a streak right *behind* the real window, which Windows itself keeps under
+//!   the pointer.
+//! * Wobble and Lean draw *over* the window. Windows owns other apps' pixels, so a snapshot
+//!   is taken as the drag starts and bent (see `sivix_core::drag_shape`). It always covers
+//!   the real window and is only shown while bent, so a window held still is the live one.
+//!
 //! Resizing a window (also a "move/size" drag) is left alone.
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use sivix_compositor::{Gpu, Layer};
 use sivix_core::drag_fx::DragFx;
+use sivix_core::drag_shape::{Bend, Shape};
 use sivix_platform::monitors::MonitorInfo;
 use sivix_platform::sys;
-use sivix_theme::motion::{Animated, Spring};
+use sivix_theme::motion::Animated;
 use sivix_theme::Color;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
+use crate::grab::{capture_part, Thumb};
 use crate::ui::child;
-use crate::win::{CopyHost, Kind, Surface};
+use crate::win::{Kind, Surface};
 
-/// Logical px of room around the window for the shadow.
-const PAD: f32 = 44.0;
 const RADIUS: f32 = 8.0;
-const GHOSTS: usize = 3;
-const GHOST_DELAY: [f32; GHOSTS] = [0.30, 0.20, 0.10];
-const GHOST_ALPHA: [f32; GHOSTS] = [0.22, 0.36, 0.52];
-const LIFT_SCALE: f32 = 0.035;
-const PULSE_SECS: f32 = 0.45;
+/// Comet: glowing shapes left along the way, how far apart in time, and how far they may trail
+/// (logical px).
+const TRAIL: usize = 14;
+const TRAIL_STEP: f32 = 0.018;
+const TRAIL_MAX: f32 = 460.0;
+/// The streak is soft, so it is drawn small and scaled up.
+const TRAIL_SHRINK: f32 = 4.0;
+/// Roughly how tall a strip of a bent window is (logical px), and how many there may be.
+/// Strips are slanted to meet each other, so a few already make a smooth curve.
+const STRIP: f32 = 32.0;
+const STRIPS: std::ops::RangeInclusive<usize> = 8..=32;
+/// Fastest the compositor is told about moves between frames, in seconds.
+const MIN_COMMIT: f32 = 0.003;
 const STILL_TICKS: u32 = 45;
+
+/// The snapshot, once the worker thread has it, and how long it took (ms).
+type Picture = Arc<Mutex<Option<(Option<Thumb>, f32)>>>;
 
 struct Run {
     hwnd: isize,
     fx: DragFx,
-    color: Color,
     scale: f32,
     /// Visible window frame, physical screen px.
     rect: [i32; 4],
     start_size: (i32, i32),
-    /// Where the visible frame sits inside the window's full rect (for the copy's source).
-    src: RECT,
+    /// Fades the streak in and out.
     k: Animated,
     ending: bool,
     t: f32,
     hist: Vec<(f32, i32, i32)>,
     still: u32,
-    jx: (f32, f32),
-    jy: (f32, f32),
+    /// How the window is bent (Wobble and Lean), and its picture on the way.
+    shape: Option<Shape>,
+    picture: Option<Picture>,
+    /// Pixel rows where the picture was cut into strips; empty until it is there.
+    cuts: Vec<i32>,
     last: Instant,
-    /// Margins (physical px) of the copy window and the shadow window around the
-    /// window; both are sized once per drag and only moved after that.
-    host_m: i32,
-    fx_m: i32,
-}
-
-struct Copies {
-    host: CopyHost,
-    /// Ghosts (oldest first) then the main copy, so the main one is drawn on top.
-    thumbs: Vec<isize>,
+    last_follow: Instant,
+    frames: u32,
+    worst: f32,
+    work: f32,
 }
 
 pub struct DragFxCtl {
-    fx_surf: Option<Surface>,
-    /// 0 = shadow, 1 = ring, 2 = floor glow.
-    layers: Vec<Layer>,
-    copies: Option<Copies>,
+    surf: Option<Surface>,
+    /// Comet's streak, from its far end to the window.
+    trail: Vec<Layer>,
+    /// The bent picture: a holder that follows the window, and its strips.
+    bent: Option<Layer>,
+    strips: Vec<Layer>,
+    /// The strips that are part of the current picture.
+    used: usize,
     run: Option<Run>,
-    logged: bool,
 }
 
-fn source_rect(hwnd: isize, frame: [i32; 4]) -> RECT {
+/// Where the visible frame sits inside the window's full rectangle.
+fn frame_part(hwnd: isize, frame: [i32; 4]) -> [i32; 4] {
     let mut wr = RECT::default();
     unsafe {
         let _ = GetWindowRect(sys::hwnd(hwnd), &mut wr);
     }
-    RECT {
-        left: frame[0] - wr.left,
-        top: frame[1] - wr.top,
-        right: frame[2] - wr.left,
-        bottom: frame[3] - wr.top,
-    }
+    [frame[0] - wr.left, frame[1] - wr.top, frame[2] - wr.left, frame[3] - wr.top]
 }
 
 impl DragFxCtl {
     pub fn new() -> Self {
-        Self { fx_surf: None, layers: Vec::new(), copies: None, run: None, logged: false }
+        Self { surf: None, trail: Vec::new(), bent: None, strips: Vec::new(), used: 0, run: None }
     }
 
-    fn ensure_windows(&mut self, gpu: &Gpu) -> bool {
-        if self.fx_surf.is_none() {
-            match Surface::create(gpu, "Sivix OS Drag Effect", Kind::ClickThrough, [0, 0, 300, 200], 1.0) {
-                Ok(s) => {
-                    for _ in 0..3 {
-                        let mut l = child(gpu, &s.target.root);
-                        l.set_opacity(0.0);
-                        self.layers.push(l);
-                    }
-                    self.fx_surf = Some(s);
-                }
-                Err(e) => {
-                    sivix_core::log::line(&format!("drag effect: overlay failed: {e}"));
-                    return false;
-                }
-            }
-        }
-        if self.copies.is_none() {
-            match CopyHost::create("Sivix OS Drag Copy") {
-                Ok(host) => self.copies = Some(Copies { host, thumbs: Vec::new() }),
-                Err(e) => {
-                    sivix_core::log::line(&format!("drag effect: copy window failed: {e}"));
-                    return false;
-                }
-            }
-        }
-        true
+    /// Is this the effect's own window?
+    pub fn owns(&self, h: HWND) -> bool {
+        self.surf.as_ref().is_some_and(|s| s.hwnd == h)
     }
 
-    fn release_thumbs(&mut self) {
-        if let Some(c) = &mut self.copies {
-            for t in c.thumbs.drain(..) {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(t);
+    fn ensure_window(&mut self, gpu: &Gpu) -> bool {
+        if self.surf.is_some() {
+            return true;
+        }
+        match Surface::create(gpu, "Sivix OS Drag Effect", Kind::ClickThrough, [0, 0, 300, 200], 1.0) {
+            Ok(s) => {
+                for _ in 0..TRAIL {
+                    let mut l = child(gpu, &s.target.root);
+                    l.set_opacity(0.0);
+                    self.trail.push(l);
                 }
+                let mut bent = child(gpu, &s.target.root);
+                bent.set_opacity(0.0);
+                self.bent = Some(bent);
+                self.surf = Some(s);
+                true
+            }
+            Err(e) => {
+                sivix_core::log::line(&format!("drag effect: overlay failed: {e}"));
+                false
             }
         }
-    }
-
-    /// Registers live copies of `hwnd`: ghosts (for the trail) and the main copy last.
-    fn register_thumbs(&mut self, hwnd: isize, n_ghosts: usize) -> bool {
-        self.release_thumbs();
-        let Some(c) = &mut self.copies else { return false };
-        for _ in 0..=n_ghosts {
-            match unsafe { DwmRegisterThumbnail(c.host.hwnd, HWND(hwnd as *mut _)) } {
-                Ok(t) => c.thumbs.push(t),
-                Err(e) => {
-                    sivix_core::log::line(&format!("drag effect: live copy refused: {e}"));
-                    break;
-                }
-            }
-        }
-        if c.thumbs.len() != n_ghosts + 1 {
-            for t in c.thumbs.drain(..) {
-                unsafe {
-                    let _ = DwmUnregisterThumbnail(t);
-                }
-            }
-            return false;
-        }
-        true
     }
 
     pub fn begin(&mut self, gpu: &Gpu, hwnd: isize, fx: DragFx, color: Color, monitors: &[MonitorInfo]) -> bool {
-        if fx == DragFx::Off || hwnd == 0 {
+        if fx == DragFx::Off || hwnd == 0 || monitors.is_empty() {
             return false;
         }
         self.finish();
         let Some(rect) = sys::window_frame_rect(hwnd) else { return false };
         let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
-        if w < 120 || h < 60 || !self.ensure_windows(gpu) {
-            return false;
-        }
-        let ghosts = if fx == DragFx::Ghost { GHOSTS } else { 0 };
-        if !self.register_thumbs(hwnd, ghosts) {
+        if w < 120 || h < 60 || !self.ensure_window(gpu) {
             return false;
         }
         let (cx, cy) = ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2);
         let scale = monitors
             .iter()
-            .find(|m| cx >= m.rect[0] && cx < m.rect[2] && cy >= m.rect[1] && cy < m.rect[3])
+            .find(|m| m.contains(cx, cy))
             .or(monitors.first())
             .map_or(1.0, |m| m.scale);
+        let bend = match fx {
+            DragFx::Wobble => Some(Bend::Wobble),
+            DragFx::Lean => Some(Bend::Lean),
+            _ => None,
+        };
+        let picture = bend.map(|_| {
+            let out: Picture = Default::default();
+            let (to, part) = (out.clone(), frame_part(hwnd, rect));
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let shot = capture_part(hwnd, part);
+                *to.lock().unwrap() = Some((shot, t.elapsed().as_secs_f32() * 1000.0));
+            });
+            out
+        });
         let mut k = Animated::ease(0.0, 170.0);
         k.set_target(1.0);
+        let now = Instant::now();
         self.run = Some(Run {
             hwnd,
             fx,
-            color,
             scale,
             rect,
             start_size: (w, h),
-            src: source_rect(hwnd, rect),
             k,
             ending: false,
             t: 0.0,
             hist: vec![(0.0, rect[0], rect[1])],
             still: 0,
-            jx: (0.0, 0.0),
-            jy: (0.0, 0.0),
-            last: Instant::now(),
-            host_m: match fx {
-                DragFx::Ghost => (380.0 * scale).round() as i32,
-                DragFx::Jelly => (w.max(h) as f32 * 0.3).round() as i32 + 16,
-                _ => (140.0 * scale).round() as i32,
-            },
-            fx_m: match fx {
-                DragFx::Jelly => (w.max(h) as f32 * 0.3).round() as i32 + (PAD * scale).round() as i32 + 16,
-                _ => ((PAD + 130.0) * scale).round() as i32,
-            },
+            shape: bend.map(|b| Shape::new(b, w, h, (sys::cursor_pos().1 - rect[1]) as f32 / h as f32)),
+            picture,
+            cuts: Vec::new(),
+            last: now,
+            last_follow: now,
+            frames: 0,
+            worst: 0.0,
+            work: 0.0,
         });
-        if !self.logged {
-            self.logged = true;
-            sivix_core::log::line(&format!("drag effect {fx:?}: live copy of {}", sys::describe_window(hwnd)));
-        }
-        self.draw_layers(gpu);
-        let (hm, fm) = self.run.as_ref().map_or((0, 0), |r| (r.host_m, r.fx_m));
-        if let Some(s) = &mut self.fx_surf {
-            s.place([rect[0] - fm, rect[1] - fm, rect[2] + fm, rect[3] + fm]);
-            s.show(false);
-        }
-        if let Some(c) = &mut self.copies {
-            c.host.place([rect[0] - hm, rect[1] - hm, rect[2] + hm, rect[3] + hm], None);
+        if fx == DragFx::Comet {
+            self.draw_streak(gpu, color);
         }
         self.apply();
-        if let Some(c) = &self.copies {
-            c.host.show();
+        let all = monitors.iter().fold(monitors[0].rect, |a, m| {
+            let r = m.rect;
+            [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]
+        });
+        if let Some(s) = &mut self.surf {
+            s.show_behind(all, bend.is_none().then(|| sys::hwnd(hwnd)));
         }
+        self.apply();
         true
     }
 
@@ -232,12 +208,19 @@ impl DragFxCtl {
         }
     }
 
-    /// The dragged window moved (location event): follow it at once.
-    pub fn moved(&mut self, hwnd: isize) {
-        let follow = self.run.as_ref().is_some_and(|r| r.hwnd == hwnd && !r.ending);
-        if follow && self.read_rect() {
-            self.apply();
+    /// The dragged window moved (location event). Mice report far more often than screens
+    /// refresh, so between frames only the picture's place is updated, and not every time.
+    pub fn moved(&mut self, hwnd: isize) -> bool {
+        let Some(run) = &mut self.run else { return false };
+        if run.hwnd != hwnd || run.ending || run.cuts.is_empty() || run.last_follow.elapsed().as_secs_f32() < MIN_COMMIT {
+            return false;
         }
+        run.last_follow = Instant::now();
+        if !self.read_rect() {
+            return true;
+        }
+        self.follow();
+        true
     }
 
     /// Reads the window's frame. Returns false when the effect was cancelled (window gone
@@ -254,8 +237,9 @@ impl DragFxCtl {
                 let moved = (r[0] - run.rect[0], r[1] - run.rect[1]);
                 if moved != (0, 0) {
                     run.still = 0;
-                    run.jx.0 -= moved.0 as f32 * 1.6;
-                    run.jy.0 -= moved.1 as f32 * 1.6;
+                    if let Some(s) = &mut run.shape {
+                        s.moved(moved.0 as f32, moved.1 as f32);
+                    }
                 }
                 run.rect = r;
                 true
@@ -267,12 +251,17 @@ impl DragFxCtl {
         }
     }
 
-    pub fn tick(&mut self, _gpu: &Gpu) -> bool {
+    pub fn tick(&mut self, gpu: &Gpu) -> bool {
         let Some(run) = &mut self.run else { return false };
         let now = Instant::now();
-        let dt = now.duration_since(run.last).as_secs_f32().clamp(0.001, 0.1);
+        let real = now.duration_since(run.last).as_secs_f32();
+        let dt = real.clamp(0.001, 0.1);
         run.last = now;
         run.t += dt;
+        run.frames += 1;
+        if run.frames > 2 {
+            run.worst = run.worst.max(real);
+        }
         let ending = run.ending;
         let before = run.rect;
         if !ending {
@@ -288,188 +277,188 @@ impl DragFxCtl {
                 run.k.set_target(0.0);
             }
         }
+        self.take_picture(gpu);
         let Some(run) = &mut self.run else { return false };
         run.k.step(dt);
         run.hist.push((run.t, run.rect[0], run.rect[1]));
         let keep = run.t - 0.6;
         run.hist.retain(|&(t, _, _)| t >= keep);
-        if run.fx == DragFx::Jelly {
-            // "Long drift": a big, slow trail while held that melts back with no bounce.
-            let sp = if run.ending { Spring { omega: 10.0, zeta: 1.0 } } else { Spring { omega: 9.0, zeta: 0.8 } };
-            let (w, h) = ((run.rect[2] - run.rect[0]) as f32, (run.rect[3] - run.rect[1]) as f32);
-            let (mx, my) = (w * 0.3, h * 0.3);
-            run.jx.0 = run.jx.0.clamp(-mx, mx);
-            run.jy.0 = run.jy.0.clamp(-my, my);
-            run.jx = sp.step(run.jx.0, run.jx.1, dt);
-            run.jy = sp.step(run.jy.0, run.jy.1, dt);
+        if let Some(s) = &mut run.shape {
+            s.step(dt);
         }
-        let settled = run.fx != DragFx::Jelly || (run.jx.0.abs() < 0.5 && run.jy.0.abs() < 0.5 && run.jx.1.abs() < 5.0 && run.jy.1.abs() < 5.0);
-        let ghosts_gone = run.fx != DragFx::Ghost || run.hist.iter().all(|&(_, x, y)| x == run.rect[0] && y == run.rect[1]);
-        if run.ending && run.k.value() < 0.01 && !run.k.is_moving() && settled && ghosts_gone {
+        // Without its picture there is nothing left to show once the window is dropped.
+        let settled = run.cuts.is_empty() || run.shape.as_ref().is_none_or(Shape::at_rest);
+        let streak_gone = run.fx != DragFx::Comet || (0..TRAIL).all(|i| run.streak(i).1 == 0.0);
+        if run.ending && !run.k.is_moving() && settled && streak_gone {
             self.finish();
             return false;
         }
         self.apply();
+        if let Some(run) = &mut self.run {
+            run.work = run.work.max(now.elapsed().as_secs_f32());
+        }
         true
     }
 
-    fn finish(&mut self) {
-        self.run = None;
-        self.release_thumbs();
-        for l in &mut self.layers {
-            l.set_opacity(0.0);
+    /// Cuts the snapshot into strips once it has arrived.
+    fn take_picture(&mut self, gpu: &Gpu) {
+        let Some(run) = &mut self.run else { return };
+        let Some((shot, ms)) = run.picture.as_ref().and_then(|p| p.lock().unwrap().take()) else { return };
+        run.picture = None;
+        let (w, h) = run.start_size;
+        let Some(shot) = shot.filter(|s| (s.w as i32, s.h as i32) == (w, h)) else {
+            sivix_core::log::line(&format!("drag effect: no picture of {}", sys::describe_window(run.hwnd)));
+            return;
+        };
+        let Some(bent) = &self.bent else { return };
+        let n = ((h as f32 / (STRIP * run.scale)) as usize).clamp(*STRIPS.start(), *STRIPS.end());
+        while self.strips.len() < n {
+            let l = child(gpu, bent);
+            l.set_soft_edges();
+            self.strips.push(l);
         }
-        if let Some(s) = &self.fx_surf {
+        let cuts: Vec<i32> = (0..=n).map(|i| (i as i32 * h) / n as i32).collect();
+        let radius = RADIUS * run.scale;
+        let mut bmp = None;
+        for i in 0..n {
+            // One row of the next strip as well, so no gap can show where two meet.
+            let (top, bottom) = (cuts[i], (cuts[i + 1] + 1).min(h));
+            let drawn = self.strips[i].draw(gpu, w as u32, (bottom - top) as u32, 1.0, |p| {
+                if bmp.is_none() {
+                    bmp = p.create_bitmap(shot.w, shot.h, &shot.bgra);
+                }
+                if let Some(b) = &bmp {
+                    p.push_clip(0.0, 0.0, w as f32, (bottom - top) as f32);
+                    p.image_rounded(b, shot.w, shot.h, 0.0, -top as f32, w as f32, h as f32, radius);
+                    p.pop_clip();
+                }
+            });
+            if drawn.is_err() || bmp.is_none() {
+                sivix_core::log::line("drag effect: couldn't draw the picture");
+                return;
+            }
+        }
+        self.used = n;
+        run.cuts = cuts;
+        // Start flat: the bend so far happened before there was anything to show.
+        if let Some(s) = &mut run.shape {
+            s.flatten();
+        }
+        sivix_core::log::line(&format!("drag effect: picture {w}x{h} in {ms:.0} ms, {n} strips"));
+    }
+
+    fn finish(&mut self) {
+        if let Some(r) = self.run.take() {
+            if r.frames > 5 {
+                sivix_core::log::line(&format!(
+                    "drag effect {:?}: {} frames, average {:.1} ms apart, longest gap {:.1} ms, most work {:.1} ms",
+                    r.fx,
+                    r.frames,
+                    r.t * 1000.0 / r.frames as f32,
+                    r.worst * 1000.0,
+                    r.work * 1000.0
+                ));
+            }
+        }
+        for l in &mut self.trail {
+            l.set_opacity(0.0);
+            l.release_content();
+        }
+        if let Some(b) = &mut self.bent {
+            b.set_opacity(0.0);
+        }
+        for l in &mut self.strips {
+            l.release_content();
+        }
+        self.used = 0;
+        if let Some(s) = &self.surf {
             s.hide();
         }
-        if let Some(c) = &self.copies {
-            c.host.hide();
-        }
     }
 
-    /// Shadow, ring and floor pixels for the window's size (drawn once per drag).
-    fn draw_layers(&mut self, gpu: &Gpu) {
+    /// Draws Comet's shapes for the window's size (once per drag).
+    fn draw_streak(&mut self, gpu: &Gpu, c: Color) {
         let Some(run) = &self.run else { return };
         let s = run.scale;
-        let (w, h) = (run.rect[2] - run.rect[0], run.rect[3] - run.rect[1]);
-        let (wl, hl) = (w as f32 / s, h as f32 / s);
-        let pad = (PAD * s).round() as i32;
-        let (lw, lh) = ((w + 2 * pad) as u32, (h + 2 * pad) as u32);
-        let c = run.color;
-        let _ = self.layers[0].draw(gpu, lw, lh, s, |p| {
-            // A soft drop shadow, deeper below than above.
-            for i in (0..22).rev() {
-                let o = (i as f32 + 1.0) * 1.8;
-                let a = 0.11 * (1.0 - i as f32 / 22.0).powf(2.2);
-                p.fill_rrect(PAD - o, PAD - o + o * 0.45, wl + 2.0 * o, hl + 2.0 * o, RADIUS + o, Color::BLACK.with_alpha(a));
-            }
-        });
-        if run.fx == DragFx::Pulse {
-            let _ = self.layers[1].draw(gpu, lw, lh, s, |p| {
-                for i in 0..6 {
-                    let o = i as f32 * 2.0;
-                    let a = 0.32 * (1.0 - i as f32 / 6.0);
-                    p.stroke_rrect(PAD - 4.0 - o, PAD - 4.0 - o, wl + 8.0 + 2.0 * o, hl + 8.0 + 2.0 * o, RADIUS + 4.0 + o, c.with_alpha(a), 2.2);
+        let (w, h) = (run.start_size.0 as f32, run.start_size.1 as f32);
+        let (wl, hl) = (w / s, h / s);
+        let (sw, sh) = ((w / TRAIL_SHRINK).ceil() as u32, (h / TRAIL_SHRINK).ceil() as u32);
+        for (i, layer) in self.trail.iter_mut().enumerate() {
+            // Narrower towards the far end, with a soft edge.
+            let inset = (1.0 - (i + 1) as f32 / TRAIL as f32) * wl.min(hl) * 0.34;
+            let _ = layer.draw(gpu, sw, sh, s / TRAIL_SHRINK, |p| {
+                for e in 0..3 {
+                    let o = inset + e as f32 * 7.0;
+                    p.fill_rrect(o, o, (wl - 2.0 * o).max(1.0), (hl - 2.0 * o).max(1.0), RADIUS + 10.0, c.with_alpha(0.34));
                 }
             });
-            let fw = wl * 0.8;
-            let _ = self.layers[2].draw(gpu, (fw * s).ceil() as u32, (44.0 * s).ceil() as u32, s, |p| {
-                for i in 0..10 {
-                    let t = i as f32 / 10.0;
-                    let hh = 40.0 - t * 34.0;
-                    let inset = t * fw * 0.3;
-                    p.fill_rrect(inset, 0.0, fw - 2.0 * inset, hh, hh / 2.0, c.with_alpha(0.07));
-                }
-            });
+            layer.set_scale(TRAIL_SHRINK, TRAIL_SHRINK, 0.0, 0.0);
         }
     }
 
-    /// Positions both windows, the copies and the layers for the current state.
+    /// Keeps the bent picture on the window.
+    fn follow(&mut self) {
+        let (Some(run), Some(surf), Some(bent)) = (&self.run, &self.surf, &mut self.bent) else { return };
+        bent.set_offset((run.rect[0] - surf.rect[0]) as f32, (run.rect[1] - surf.rect[1]) as f32);
+    }
+
+    /// Everything for the current frame. The caller commits it in one go.
     fn apply(&mut self) {
-        let Some(run) = &self.run else { return };
-        let r = run.rect;
-        let s = run.scale;
-        let k = run.k.value().clamp(0.0, 1.0);
-        let (w, h) = ((r[2] - r[0]) as f32, (r[3] - r[1]) as f32);
-        let (cx, cy) = (r[0] as f32 + w / 2.0, r[1] as f32 + h / 2.0);
-
-        // Where the main copy goes, in screen px.
-        let grow = |f: f32| [cx - w * f / 2.0, cy - h * f / 2.0, cx + w * f / 2.0, cy + h * f / 2.0];
-        let main: [f32; 4] = match run.fx {
-            DragFx::Lift => grow(1.0 + LIFT_SCALE * k),
-            DragFx::Pulse => {
-                let p = (run.t / PULSE_SECS).clamp(0.0, 1.0);
-                let pop = if run.t < 0.16 { 0.05 * (run.t / 0.16).sqrt() } else { 0.02 + 0.03 * (1.0 - (p - 0.35).max(0.0) / 0.65) };
-                grow(1.0 + pop * k)
-            }
-            DragFx::Jelly => {
-                // The copy stretches toward the side it lags on, so it always covers the
-                // real window; overshooting the other way is the wobble.
-                let (dx, dy) = (run.jx.0, run.jy.0);
-                [r[0] as f32 + dx.min(0.0), r[1] as f32 + dy.min(0.0), r[2] as f32 + dx.max(0.0), r[3] as f32 + dy.max(0.0)]
-            }
-            _ => [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
-        };
-        let mut ghost_rects: Vec<([f32; 4], u8)> = Vec::new();
-        if run.fx == DragFx::Ghost {
-            for i in 0..GHOSTS {
-                let want = run.t - GHOST_DELAY[i];
-                let &(_, gx, gy) = run.hist.iter().rev().find(|&&(t, _, _)| t <= want).unwrap_or(&run.hist[0]);
-                let dist = (((gx - r[0]) as f32).powi(2) + ((gy - r[1]) as f32).powi(2)).sqrt();
-                let strength = (dist / (30.0 * s)).min(1.0);
-                let a = (GHOST_ALPHA[i] * strength * 255.0).round() as u8;
-                ghost_rects.push(([gx as f32, gy as f32, gx as f32 + w, gy as f32 + h], a));
+        self.follow();
+        let (Some(run), Some(surf)) = (&self.run, &self.surf) else { return };
+        if run.fx == DragFx::Comet {
+            let k = if run.ending { 1.0 } else { run.k.value().clamp(0.0, 1.0) };
+            for (i, layer) in self.trail.iter_mut().enumerate() {
+                let ((x, y), alpha) = run.streak(i);
+                if alpha > 0.0 {
+                    layer.set_offset_f(x - surf.rect[0] as f32, y - surf.rect[1] as f32);
+                }
+                layer.set_opacity(alpha * k);
             }
         }
-
-        // Both windows keep their size for the whole drag and just follow the window.
-        let pad = (PAD * s).round();
-        let (hm, fm) = (run.host_m, run.fx_m);
-        let host_r = [r[0] - hm, r[1] - hm, r[2] + hm, r[3] + hm];
-        let fx_r = [r[0] - fm, r[1] - fm, r[2] + fm, r[3] + fm];
-        if let Some(surf) = &mut self.fx_surf {
-            if surf.rect[0] != fx_r[0] || surf.rect[1] != fx_r[1] {
-                surf.move_to(fx_r[0], fx_r[1]);
-            }
+        let (Some(shape), Some(bent)) = (&run.shape, &mut self.bent) else { return };
+        let show = !run.cuts.is_empty() && !shape.at_rest();
+        bent.set_opacity(if show { 1.0 } else { 0.0 });
+        if !show {
+            return;
         }
-        let (fox, foy) = (fx_r[0] as f32, fx_r[1] as f32);
-        let mw = main[2] - main[0];
-        let mh = main[3] - main[1];
-        let shadow = &mut self.layers[0];
-        shadow.set_scale(mw / w, mh / h, (w + 2.0 * pad) / 2.0, (h + 2.0 * pad) / 2.0);
-        shadow.set_offset_f((main[0] + main[2]) / 2.0 - (w / 2.0 + pad) - fox, (main[1] + main[3]) / 2.0 - (h / 2.0 + pad) - foy);
-        shadow.set_opacity(k);
-        if run.fx == DragFx::Pulse {
-            let p = (run.t / PULSE_SECS).clamp(0.0, 1.0);
-            let ring = &mut self.layers[1];
-            let g = 1.0 + 0.06 * (1.0 - (1.0 - p).powi(3));
-            ring.set_scale(g, g, (w + 2.0 * pad) / 2.0, (h + 2.0 * pad) / 2.0);
-            ring.set_offset_f(r[0] as f32 - pad - fox, r[1] as f32 - pad - foy);
-            ring.set_opacity((1.0 - p).powi(2) * k);
-            let floor = &mut self.layers[2];
-            floor.set_offset_f(r[0] as f32 + w * 0.1 - fox, main[3] - 6.0 * s - foy);
-            floor.set_opacity(k);
-        }
-
-        // The copies, last so they end up on top.
-        let Some(c) = &mut self.copies else { return };
-        if c.host.rect[0] != host_r[0] || c.host.rect[1] != host_r[1] {
-            c.host.move_to(host_r[0], host_r[1]);
-        }
-        let (hx, hy) = (host_r[0] as f32, host_r[1] as f32);
-        let to_rect = |q: [f32; 4]| RECT {
-            left: (q[0] - hx).round() as i32,
-            top: (q[1] - hy).round() as i32,
-            right: (q[2] - hx).round() as i32,
-            bottom: (q[3] - hy).round() as i32,
-        };
-        let set = |t: isize, q: [f32; 4], opacity: u8| {
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: to_rect(q),
-                rcSource: run.src,
-                opacity,
-                fVisible: (opacity > 0).into(),
-                fSourceClientAreaOnly: false.into(),
-            };
-            unsafe {
-                let _ = DwmUpdateThumbnailProperties(t, &props);
-            }
-        };
-        let n = c.thumbs.len();
-        for (i, (g, a)) in ghost_rects.iter().enumerate() {
-            if i + 1 < n {
-                set(c.thumbs[i], *g, *a);
-            }
-        }
-        if let Some(&t) = c.thumbs.last() {
-            set(t, main, 255);
+        // The real window may be a frame or two ahead of what is sent now.
+        let frame = (run.t / run.frames.max(1) as f32).clamp(0.004, 0.017);
+        let o = shape.outline(self.used, frame * 1.5);
+        let sx = o.width / run.start_size.0 as f32;
+        for (i, layer) in self.strips.iter_mut().take(self.used).enumerate() {
+            let ((x0, y0), (x1, y1)) = (o.lines[i], o.lines[i + 1]);
+            let rows = (run.cuts[i + 1] - run.cuts[i]) as f32;
+            layer.set_slant(x0, y0 as f32, sx, (y1 - y0) as f32 / rows, (x1 - x0) / rows);
         }
     }
 }
 
-impl Drop for DragFxCtl {
-    fn drop(&mut self) {
-        self.release_thumbs();
+impl Run {
+    /// Part `i` of Comet's streak (0 is the far end): where it is on the screen, and its
+    /// opacity. Zero opacity once the window has stopped and the streak caught up.
+    fn streak(&self, i: usize) -> ((f32, f32), f32) {
+        let want = self.t - (TRAIL - i) as f32 * TRAIL_STEP;
+        let after = self.hist.iter().position(|p| p.0 > want).unwrap_or(self.hist.len());
+        let (x, y) = match (after.checked_sub(1).map(|b| self.hist[b]), self.hist.get(after)) {
+            (Some(a), Some(b)) => {
+                let u = (want - a.0) / (b.0 - a.0).max(0.0001);
+                (a.1 as f32 + (b.1 - a.1) as f32 * u, a.2 as f32 + (b.2 - a.2) as f32 * u)
+            }
+            (Some(p), None) | (None, Some(&p)) => (p.1 as f32, p.2 as f32),
+            (None, None) => (self.rect[0] as f32, self.rect[1] as f32),
+        };
+        let at = (self.rect[0] as f32, self.rect[1] as f32);
+        let (mut dx, mut dy) = (x - at.0, y - at.1);
+        let far = dx.hypot(dy);
+        if far < 1.0 {
+            return (at, 0.0);
+        }
+        let near = (i + 1) as f32 / TRAIL as f32;
+        let max = TRAIL_MAX * self.scale * (1.0 - near * 0.9);
+        if far > max {
+            (dx, dy) = (dx * max / far, dy * max / far);
+        }
+        ((at.0 + dx, at.1 + dy), near * near * 0.5 * (far / (24.0 * self.scale)).min(1.0))
     }
 }

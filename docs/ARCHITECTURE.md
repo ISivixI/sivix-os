@@ -37,7 +37,6 @@ sivix/
 │   ├── (M3) sivix-elevate/    tiny admin helper: restore point, HKLM policies, Appx, tasks
 ├── assets/fonts/              Adwaita Sans (OFL), shipped as a file, not embedded
 ├── dist/mirage.sha256         SHA-256 of the mirage.exe the installer ships (baked in at build)
-├── apps/sivix-files           Sivix Files, the file manager (own exe; embedded in SivixOS.exe)
 ├── apps/sivix-settings        Sivix Settings (own exe; embedded in SivixOS.exe): Sivix-only pages (updates, shell, widgets, window effects, Files, dock), search, update banner
 ├── crates/sivix-settings-core Settings' catalog of pages and the search over it
 ├── crates/sivix-files-core    Files' pure logic: folder reading, sorting, selection, grid layout, text editing, dock-pin edit
@@ -224,7 +223,6 @@ Nothing in Sivix Files has been run on Windows by its author; this is the first 
 19. Move the window to a monitor with a different scale: the layout re-scales without blur.
 20. Dock: delete `%LOCALAPPDATA%\SivixOS\files-pinned`, restart Sivix OS: Mirage's dock shows *Files* where *File Explorer* was, and `%APPDATA%\Mirage\config.json.before-sivixos` exists. Clicking the dock icon opens Files; a second click focuses the same window.
 
-21b. Files looks: Settings → Sivix Files → *Look: Windows style*, then click into an open Files window. It becomes a tab strip, address bar, command bar and details list; the buttons grey out with no selection, *Sort* and *View* open menus, clicking a column heading sorts by it and clicking it again reverses. *Look: Glass* gives a floating sidebar, translucent tiles and a dock with New, Sort, View and More. *Look: Classic* returns to the original. In all three: drag the empty header to move the window, search, rename in place, resize, toggle grid and list.
 
 21a. Refresh: the circular-arrow button beside Up reloads the folder (create a file in Explorer, press it: the file appears) and re-reads drive free space. Sort by Size, descending, switch to the list view, turn on hidden files, resize the window, close Files and reopen it: all of it comes back. Deleting `%APPDATA%\SivixFiles\settings.txt` restores the defaults.
 
@@ -255,7 +253,6 @@ Nothing in Sivix Settings has been run on Windows by its author; this is the fir
 35. Widgets: hold left click on a widget and drag; it follows the pointer, stays on screen and below the top bar, and is where you left it after restarting Sivix OS. A plain click still opens its app. The clock's "PM" is not cut off.
 36. Windows key: the overview opens with the search pill sliding in, a red ring with one ripple, and a blinking caret; typing starts searching at once. Clicking the pill keeps the overview open; clicking empty backdrop still closes it.
 37. Quick Settings: Power Mode cycles Power Saver / Balanced / Performance and Dark Style switches Windows' theme. If either fails, the tile snaps back and sivix.log says why.
-38. Setup has a "How should Files look?" page after the widgets page, with three cards (Classic, Windows style, Glass) and *Not now*. The summary's *Look* row names the choice. Whatever is picked is `files_look` in `config.json`, and Settings → Sivix Files lists the same three looks.
 
 ## Drag animations
 `apps/sivix-shell/src/dragfx.rs`: EVENT_SYSTEM_MOVESIZESTART/END hooks (winevents.rs) start and end a 16 ms timer (`TIMER_DRAGFX`). One click-through overlay (WS_EX_LAYERED|TRANSPARENT, set at creation) is window-sized (the dragged window plus a margin) and moves with it each tick; it draws glow/ghost/outline/ring layers around `DWMWA_EXTENDED_FRAME_BOUNDS` of the dragged window. Foreign windows' pixels cannot be bent, so Jelly is a spring-lagged outline. Choice: `Config.drag_fx`, read from disk at each drag so Settings applies at once. Unverified on real Windows.

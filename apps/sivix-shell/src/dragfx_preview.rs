@@ -32,11 +32,15 @@ fn window(p: &Painter, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-fn rings(p: &Painter, x: f32, y: f32, w: f32, h: f32, c: Color, n: usize, peak: f32) {
-    for i in (0..n).rev() {
-        let o = 2.0 + i as f32 * 1.7;
-        let a = peak * (1.0 - i as f32 / n as f32).powi(2);
-        p.stroke_rrect(x - o, y - o, w + 2.0 * o, h + 2.0 * o, 7.0 + o, c.with_alpha(a), 1.8);
+/// The same window bent sideways: `bend` gives the offset at a height from 0 to 1.
+fn bent(p: &Painter, x: f32, y: f32, w: f32, h: f32, bend: impl Fn(f32) -> f32) {
+    let n = (h / 2.0).ceil() as usize;
+    let row = h / n as f32;
+    for i in 0..n {
+        let top = y + i as f32 * row;
+        p.push_clip(0.0, top, x + w * 2.0, row + 0.3);
+        window(p, x + bend((i as f32 + 0.5) / n as f32), y, w, h);
+        p.pop_clip();
     }
 }
 
@@ -47,40 +51,14 @@ pub fn paint(p: &Painter, fx: DragFx, w: f32, h: f32, accent: Color) {
     let (ww, wh) = (w * 0.50, h * 0.50);
     let (x, y) = (w * 0.36, h * 0.26);
     match fx {
-        DragFx::Lift => {
-            for i in (0..10).rev() {
-                let o = 1.0 + i as f32 * 1.6;
-                let a = 0.30 * (1.0 - i as f32 / 10.0).powi(2);
-                p.stroke_rrect(x - o, y - o, ww + 2.0 * o, wh + 2.0 * o + o * 0.3, 7.0 + o, Color::BLACK.with_alpha(a), 1.8);
-            }
-            rings(p, x, y, ww, wh, accent, 8, 0.5);
-            p.stroke_rrect(x - 1.5, y - 1.5, ww + 3.0, wh + 3.0, 8.5, accent.with_alpha(0.55), 1.5);
-            window(p, x, y, ww, wh);
-        }
-        DragFx::Ghost => {
-            for (k, a) in [(3.0, 0.35), (2.0, 0.62), (1.0, 1.0)] {
-                let (gx, gy) = (x - k * 15.0, y + k * 6.0);
-                p.fill_rrect(gx, gy, ww, wh, 7.0, accent.with_alpha(0.14 * a));
-                p.stroke_rrect(gx + 0.75, gy + 0.75, ww - 1.5, wh - 1.5, 7.0, accent.with_alpha(0.9 * a), 1.5);
-            }
-            window(p, x, y, ww, wh);
-        }
-        DragFx::Jelly => {
-            // The outline has been left behind and is stretching back.
-            let (ox, oy) = (x - 12.0, y + 6.0);
-            rings(p, ox, oy, ww + 8.0, wh + 3.0, accent, 6, 0.35);
-            p.stroke_rrect(ox - 1.5, oy - 1.5, ww + 11.0, wh + 6.0, 8.5, accent.with_alpha(0.9), 2.0);
-            window(p, x, y, ww, wh);
-        }
-        DragFx::Pulse => {
-            p.stroke_rrect(x - 12.0, y - 12.0, ww + 24.0, wh + 24.0, 18.0, accent.with_alpha(0.42), 2.0);
-            p.stroke_rrect(x - 1.5, y - 1.5, ww + 3.0, wh + 3.0, 8.5, accent.with_alpha(0.9), 2.0);
-            let fw = ww * 0.86;
-            for i in 0..10 {
-                let t = i as f32 / 10.0;
-                let hh = 22.0 - t * 19.0;
-                let inset = t * fw * 0.30;
-                p.fill_rrect(x + (ww - fw) / 2.0 + inset, y + wh - 1.0, fw - 2.0 * inset, hh, hh / 2.0, accent.with_alpha(0.09));
+        DragFx::Wobble => bent(p, x, y, ww, wh, |f| -20.0 * f * f + 5.0 * (f * 7.0).sin() * f),
+        DragFx::Lean => bent(p, x, y, ww, wh, |f| 26.0 * (0.5 - f)),
+        DragFx::Comet => {
+            for i in 0..12 {
+                let t = (i + 1) as f32 / 12.0;
+                let inset = (1.0 - t) * wh * 0.34;
+                let (dx, dy) = ((1.0 - t) * -58.0, (1.0 - t) * 22.0);
+                p.fill_rrect(x + dx + inset, y + dy + inset, ww - 2.0 * inset, wh - 2.0 * inset, 9.0, accent.with_alpha(0.22 * t * t + 0.02));
             }
             window(p, x, y, ww, wh);
         }

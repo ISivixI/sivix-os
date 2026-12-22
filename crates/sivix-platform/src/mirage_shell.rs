@@ -301,6 +301,28 @@ pub fn wallpaper_path() -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Tells Windows a file was replaced, so it reads its icon again.
+pub fn file_changed(path: &std::path::Path) {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_PATHW};
+    let p = HSTRING::from(path.as_os_str());
+    unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, Some(p.as_ptr() as *const c_void), None) };
+}
+
+/// Writes a .lnk shortcut to a program.
+pub fn create_link(link: &std::path::Path, target: &std::path::Path, about: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        l.SetPath(&HSTRING::from(target.as_os_str()))?;
+        if let Some(dir) = target.parent() {
+            l.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+        }
+        l.SetDescription(&HSTRING::from(about))?;
+        l.cast::<IPersistFile>()?.Save(&HSTRING::from(link.as_os_str()), true)
+    }
+}
+
 /// Target path of a .lnk shortcut.
 pub fn link_target(path: &str) -> Option<String> {
     unsafe {

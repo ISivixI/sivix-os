@@ -126,6 +126,8 @@ pub struct LayoutCfg {
     pub hot_corner: bool,
     /// Hide the top bar for maximized apps, not only for full-screen ones.
     pub hide_for_maximized: bool,
+    /// Mirage's dock shows only while the Activities overview is open, like GNOME's dash.
+    pub dock_in_overview_only: bool,
 }
 
 impl Default for LayoutCfg {
@@ -136,6 +138,7 @@ impl Default for LayoutCfg {
             overview: true,
             hot_corner: true,
             hide_for_maximized: true,
+            dock_in_overview_only: true,
         }
     }
 }
@@ -171,12 +174,12 @@ pub struct Config {
     pub debug: DebugCfg,
     pub experimental: Experimental,
     pub widgets: crate::widgets::WidgetsCfg,
-    /// How Sivix Files looks (chosen in setup, changeable in Settings).
-    pub files_look: crate::files_look::FilesLook,
     /// What is drawn around an app window while it is dragged (setup / Settings).
     pub drag_fx: crate::drag_fx::DragFx,
     /// Mirage's "hide the dock" options have been switched off once for this install.
     pub dock_visible_applied: bool,
+    /// Sivix OS turned off Mirage's reserved screen space because the dock is hidden.
+    pub dock_space_released: bool,
     /// Linux (WSL2) is paused from the top bar's Linux menu: nothing starts it until asked.
     pub linux_paused: bool,
     /// Run the Linux desktop nested in WSLg (GPU-composited) instead of Remote Desktop.
@@ -207,9 +210,9 @@ impl Default for Config {
             dash: DashCfg::default(),
             debug: DebugCfg::default(),
             widgets: crate::widgets::WidgetsCfg::default(),
-            files_look: crate::files_look::FilesLook::default(),
             drag_fx: crate::drag_fx::DragFx::default(),
             dock_visible_applied: false,
+            dock_space_released: false,
             linux_paused: false,
             linux_wslg: false,
             linux_wsl: false,
@@ -229,11 +232,10 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
-    /// Takes over the Files look and drag animation chosen in Settings while this copy was in memory, so a
-    /// later save from the running shell doesn't put the old look back.
-    pub fn adopt_files_look(&mut self) {
+    /// Takes over the drag animation chosen in Settings while this copy was in memory, so a
+    /// later save from the running shell doesn't put the old one back.
+    pub fn adopt_settings(&mut self) {
         let on_disk = Self::load();
-        self.files_look = on_disk.files_look;
         self.drag_fx = on_disk.drag_fx;
     }
 

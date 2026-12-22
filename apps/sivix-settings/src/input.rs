@@ -320,17 +320,6 @@ impl App {
                 }
                 None => self.notice("Sivix OS isn't running from its usual place, so I can't find it. Start SivixOS.exe once and try again."),
             },
-            c if c.starts_with("files-look:") => {
-                if let Some(look) = sivix_core::files_look::FilesLook::from_id(&c["files-look:".len()..]) {
-                    let mut cfg = sivix_core::config::Config::load();
-                    cfg.files_look = look;
-                    cfg.save();
-                    self.notice(format!(
-                        "Files now uses the {} look. Open Files windows switch over right away.",
-                        look.label()
-                    ));
-                }
-            }
             c if c.starts_with("drag-fx:") => {
                 if let Some(fx) = sivix_core::drag_fx::DragFx::from_id(&c["drag-fx:".len()..]) {
                     let mut cfg = sivix_core::config::Config::load();
@@ -357,6 +346,14 @@ impl App {
                     sys::shell_open(&m.to_string_lossy(), None);
                 } else {
                     self.notice("Mirage isn't installed yet. It is set up from the Sivix OS welcome tour.");
+                }
+            }
+            "storage" => {
+                let f = sivix_core::storage_exe_path();
+                if f.exists() {
+                    sys::shell_open(&f.to_string_lossy(), None);
+                } else {
+                    self.notice("Sivix Storage isn't installed yet. Start SivixOS.exe once and try again.");
                 }
             }
             "files" => {
