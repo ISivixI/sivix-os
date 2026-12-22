@@ -124,6 +124,8 @@ pub struct LayoutCfg {
     /// M2: Activities Overview, Super-tap, hot corner.
     pub overview: bool,
     pub hot_corner: bool,
+    /// Hide the top bar for maximized apps, not only for full-screen ones.
+    pub hide_for_maximized: bool,
 }
 
 impl Default for LayoutCfg {
@@ -133,6 +135,7 @@ impl Default for LayoutCfg {
             dash: true,
             overview: true,
             hot_corner: true,
+            hide_for_maximized: true,
         }
     }
 }

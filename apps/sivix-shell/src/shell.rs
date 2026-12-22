@@ -2,6 +2,7 @@
 //! loop only while something animates.
 
 use sivix_compositor::{is_device_lost, now_seconds, FrameClock, Gpu};
+use sivix_core::cover::Cover;
 use sivix_core::config::{Accent, Config, DashMode, StyleMode};
 use sivix_core::frame_stats::FrameStats;
 use sivix_core::{log, EXIT_CLEAN, EXIT_RESTART};
@@ -72,7 +73,8 @@ pub struct Shell {
     state: SystemState,
     owns_taskbar: bool,
     taskbar_created: u32,
-    fullscreen_monitor: Option<isize>,
+    /// Monitors an app has taken over, and how. The top bar stays off those.
+    covers: Vec<(isize, Cover)>,
     /// Linux is full screen: it's the whole computer. Bars, Dash, hot corner and the
     /// Windows-key hook are out of the way, and other monitors are blacked out.
     linux_mode: bool,
@@ -170,7 +172,7 @@ impl Shell {
             },
             owns_taskbar,
             taskbar_created: taskbar::taskbar_created_message(),
-            fullscreen_monitor: None,
+            covers: Vec::new(),
             linux_mode: false,
             linux_mode_applied: false,
             linux_cover: None,
@@ -258,14 +260,16 @@ impl Shell {
 
     fn show_bars(&mut self) {
         win::set_timer(self.msg, TIMER_FULLSCREEN, 700);
+        // A rebuild (display change, settings) must not bring the bar back over a fullscreen app.
+        self.covers = self.find_covers().0;
+        let hidden: Vec<bool> = self.bars.iter().map(|b| self.bar_hidden(b)).collect();
         let clock = locale::panel_clock(
             self.cfg.appearance.clock_show_weekday,
             self.cfg.appearance.clock_show_seconds,
         );
-        for b in &mut self.bars {
+        for (b, hide) in self.bars.iter_mut().zip(hidden) {
             b.draw_all(&self.gpu, &self.pal, &self.state, &clock);
-            // A rebuild (display change, settings) must not bring the bar back over a fullscreen app.
-            b.fullscreen_hidden = self.linux_mode || self.fullscreen_monitor == Some(b.monitor.handle);
+            b.fullscreen_hidden = hide;
             if !b.fullscreen_hidden {
                 b.surf.show(false);
             }
@@ -279,6 +283,7 @@ impl Shell {
                 );
             }
         }
+        self.watch_top_edge();
     }
 
     // ------------------------------------------------------------------------------
@@ -1175,6 +1180,7 @@ impl Shell {
         if let Some(b) = self.bars.get_mut(mi) {
             b.set_active(Some(Part::Activities));
         }
+        self.place_bars();
         self.request_activity_assets();
         self.kick();
     }
@@ -1225,6 +1231,7 @@ impl Shell {
         for b in &mut self.bars {
             b.set_active(None);
         }
+        self.place_bars();
         self.kick_if(s);
         self.kick();
     }
@@ -1534,7 +1541,7 @@ impl Shell {
 
     fn update_dash_visibility(&mut self) {
         let Some(d) = self.dash.as_ref() else { return };
-        let fs = self.fullscreen_monitor == Some(d.monitor.handle);
+        let fs = self.covers.contains(&(d.monitor.handle, Cover::Fullscreen));
         let want = !fs
             && !self.linux_mode
             && match self.cfg.dash.mode {
@@ -1707,23 +1714,47 @@ impl Shell {
         }
     }
 
+    /// The monitors apps have taken over, and those windows for the log.
+    fn find_covers(&self) -> (Vec<(isize, Cover)>, Vec<isize>) {
+        let mut all = sys::covering_windows();
+        all.retain(|c| c.1 == Cover::Fullscreen || self.cfg.layout.hide_for_maximized);
+        all.sort_unstable_by_key(|c| c.0);
+        (all.iter().map(|c| (c.0, c.1)).collect(), all.iter().map(|c| c.2).collect())
+    }
+
     fn update_fullscreen(&mut self) {
-        let fg = sys::foreground();
-        let fs = (fg != 0 && sys::is_fullscreen(fg)).then(|| {
-            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
-            unsafe { MonitorFromWindow(sys::hwnd(fg), MONITOR_DEFAULTTONEAREST).0 as isize }
-        });
-        if fs == self.fullscreen_monitor && self.linux_mode == self.linux_mode_applied {
+        let (covers, windows) = self.find_covers();
+        if covers == self.covers && self.linux_mode == self.linux_mode_applied {
             return;
         }
-        self.fullscreen_monitor = fs;
+        if covers.is_empty() {
+            log::line("no fullscreen app, top bar back");
+        }
+        for (c, h) in covers.iter().zip(windows).filter(|(c, _)| !self.covers.contains(c)) {
+            log::line(&format!("{:?} app, hiding top bar: {}", c.1, sys::describe_window(h)));
+        }
+        self.covers = covers;
         self.linux_mode_applied = self.linux_mode;
-        log::line(&match fs {
-            Some(_) => format!("fullscreen app in front, hiding top bar: {}", sys::describe_window(fg)),
-            None => "no fullscreen app, top bar back".to_string(),
-        });
-        for b in &mut self.bars {
-            let hide = self.linux_mode || fs == Some(b.monitor.handle);
+        self.watch_top_edge();
+        self.place_bars();
+        self.update_dash_visibility();
+    }
+
+    fn cover_on(&self, monitor: isize) -> Option<Cover> {
+        self.covers.iter().find(|c| c.0 == monitor).map(|c| c.1)
+    }
+
+    fn bar_hidden(&self, b: &TopBar) -> bool {
+        // The overview is drawn to have the bar above it.
+        let overview = self.activities.as_ref().is_some_and(|a| a.is_open());
+        self.linux_mode || (self.cover_on(b.monitor.handle).is_some() && !b.revealed && !overview)
+    }
+
+    /// Shows or hides each bar, where that changed.
+    fn place_bars(&mut self) {
+        for i in 0..self.bars.len() {
+            let hide = self.bar_hidden(&self.bars[i]);
+            let b = &mut self.bars[i];
             if hide != b.fullscreen_hidden {
                 b.fullscreen_hidden = hide;
                 if hide {
@@ -1733,7 +1764,36 @@ impl Shell {
                 }
             }
         }
-        self.update_dash_visibility();
+    }
+
+    /// The pointer only calls the bar back over a maximized app, never over a game or a video.
+    fn watch_top_edge(&mut self) {
+        for i in 0..self.bars.len() {
+            if self.cover_on(self.bars[i].monitor.handle) != Some(Cover::Maximized) {
+                self.bars[i].reveal = Default::default();
+                self.bars[i].revealed = false;
+            }
+        }
+        if !self.linux_mode && self.covers.iter().any(|c| c.1 == Cover::Maximized) {
+            win::set_timer(self.msg, TIMER_EDGE, 100);
+        } else {
+            win::kill_timer(self.msg, TIMER_EDGE);
+        }
+    }
+
+    fn check_top_edge(&mut self) {
+        let (now, (x, y), pressed) = (now_seconds(), sys::cursor_pos(), sys::mouse_pressed());
+        for i in 0..self.bars.len() {
+            if self.cover_on(self.bars[i].monitor.handle) != Some(Cover::Maximized) {
+                continue;
+            }
+            let menu = self.open_pop.is_some_and(|(_, bar)| bar == i);
+            let b = &mut self.bars[i];
+            let m = b.monitor.rect;
+            let inside = x >= m[0] && x < m[2] && y >= m[1];
+            b.revealed = b.reveal.update(now, inside && y <= m[1], inside && y < m[1] + b.surf.h() + 4, menu, pressed);
+        }
+        self.place_bars();
     }
 
     fn on_timer(&mut self, id: usize) {
@@ -1743,6 +1803,7 @@ impl Shell {
                 self.update_fullscreen();
                 self.update_linux_pill();
             }
+            TIMER_EDGE => self.check_top_edge(),
             TIMER_LINUXBAR => crate::linux::hide_connection_bar(),
             TIMER_DRAGFX => {
                 let live = self.dragfx.as_mut().is_some_and(|d| d.tick(&self.gpu));

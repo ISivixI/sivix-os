@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sivix_core::cover::{classify, Cover};
 use windows::core::{w, BOOL, HSTRING, PCSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -505,46 +506,73 @@ pub fn is_maximized(h: Hwnd) -> bool {
     unsafe { IsZoomed(wh).as_bool() && IsWindowVisible(wh).as_bool() && !IsIconic(wh).as_bool() }
 }
 
-/// True when `h` covers its whole monitor (borderless/exclusive fullscreen games, videos).
-pub fn is_fullscreen(h: Hwnd) -> bool {
-    if h == 0 {
-        return false;
-    }
+/// How `h` takes over its monitor, and which monitor that is.
+fn cover_of(h: Hwnd) -> Option<(isize, Cover)> {
     let wh = hwnd(h);
-    let class = class_name(wh);
-    if matches!(
-        class.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-    ) {
-        return false;
-    }
-    if window_pid(h) == own_pid() {
-        return false;
-    }
     unsafe {
-        // An ordinary maximized window (with a title bar) overhangs the screen too; that isn't fullscreen.
-        // Apps that keep their title bar even in fullscreen (Store apps) are told apart by
-        // Windows' own "full-screen app" answer.
-        let style = GetWindowLongPtrW(wh, GWL_STYLE) as u32;
-        let captioned_max = IsZoomed(wh).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0;
-        if captioned_max && !user_busy() {
-            return false;
-        }
+        let zoomed = IsZoomed(wh).as_bool();
         let mut r = RECT::default();
-        if GetWindowRect(wh, &mut r).is_err() {
-            return false;
-        }
+        GetWindowRect(wh, &mut r).ok()?;
         let hm = MonitorFromWindow(wh, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if !GetMonitorInfoW(hm, &mut mi).as_bool() {
-            return false;
+            return None;
         }
         let m = mi.rcMonitor;
-        r.left <= m.left + 2 && r.top <= m.top + 2 && r.right >= m.right - 2 && r.bottom >= m.bottom - 2
+        let title_bar = GetWindowLongPtrW(wh, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        // Asked only when it matters; it is about the app in front, so only for that one.
+        let busy = zoomed && title_bar && h == foreground() && user_busy();
+        classify([r.left, r.top, r.right, r.bottom], [m.left, m.top, m.right, m.bottom], zoomed, title_bar, busy)
+            .map(|c| (hm.0 as isize, c))
     }
+}
+
+/// Windows that take over a monitor, whichever window has the focus: a game on one screen stays
+/// full screen while you use the other. At most one per monitor; full screen wins.
+pub fn covering_windows() -> Vec<(isize, Cover, Hwnd)> {
+    let mut found: Vec<(isize, Cover, Hwnd)> = Vec::new();
+    let mut add = |h: Hwnd| {
+        let Some((monitor, cover)) = cover_of(h) else { return };
+        match found.iter_mut().find(|f| f.0 == monitor) {
+            Some(f) if f.1 < cover => *f = (monitor, cover, h),
+            Some(_) => {}
+            None => found.push((monitor, cover, h)),
+        }
+    };
+    // The app in front may not look like an app window at all (games, the lock screen).
+    let fg = foreground();
+    // Windows' own Alt+Tab and Task View span the screen for a moment.
+    let passing = matches!(class_name(hwnd(fg)).as_str(), "#32769" | "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame");
+    if !passing && !is_desktop_or_minimized(fg) && window_pid(fg) != own_pid() && !is_dock_overlay(fg) && cover_of(fg).is_some() {
+        add(fg);
+    }
+    for wh in all_top_level() {
+        let h = raw(wh);
+        // Cheap questions first: this runs whenever a window moves.
+        if h == fg || is_desktop_or_minimized(h) || cover_of(h).is_none() || !is_app_window(wh) || window_pid(h) == own_pid() {
+            continue;
+        }
+        // See-through overlays (recording, chat) span the screen without covering it.
+        let ex = unsafe { GetWindowLongPtrW(wh, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_TRANSPARENT.0 == 0 {
+            add(h);
+        }
+    }
+    found
+}
+
+/// Mirage's dock is a see-through window as large as the screen.
+fn is_dock_overlay(h: Hwnd) -> bool {
+    let ex = unsafe { GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) } as u32;
+    ex & WS_EX_TOOLWINDOW.0 != 0 && process_exe(window_pid(h)).to_lowercase().ends_with("\\mirage.exe")
+}
+
+/// A mouse button is held down.
+pub fn mouse_pressed() -> bool {
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
 /// Find one of Mirage's own windows by its exact title.

@@ -57,6 +57,8 @@ pub const TIMER_FULLSCREEN: usize = 8;
 pub const TIMER_DRAGFX: usize = 9;
 /// While Linux is full screen: keeps Remote Desktop's own connection bar hidden.
 pub const TIMER_LINUXBAR: usize = 10;
+/// While a maximized app hides the bar: is the pointer resting against the top edge?
+pub const TIMER_EDGE: usize = 11;
 
 const CLASS: PCWSTR = w!("SivixShellSurface");
 

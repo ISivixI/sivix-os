@@ -39,6 +39,9 @@ pub struct TopBar {
     /// The part whose popover is open on this bar (drawn highlighted).
     active: Option<Part>,
     pub fullscreen_hidden: bool,
+    /// Brings the bar back over a maximized app while the pointer is at the top edge.
+    pub reveal: sivix_core::cover::EdgeReveal,
+    pub revealed: bool,
     clock_text: String,
 }
 
@@ -134,6 +137,8 @@ impl TopBar {
             pressed: None,
             active: None,
             fullscreen_hidden: false,
+            reveal: Default::default(),
+            revealed: false,
             clock_text: String::new(),
         })
     }

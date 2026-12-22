@@ -5,6 +5,7 @@
 pub mod overview;
 pub mod calendar;
 pub mod config;
+pub mod cover;
 pub mod frame_stats;
 pub mod log;
 pub mod drag_fx;
