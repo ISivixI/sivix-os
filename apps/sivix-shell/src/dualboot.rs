@@ -231,10 +231,6 @@ pub fn switch_cli(for_real: bool, hibernate: bool) {
         return;
     }
 
-    if for_real && !cfg!(any(feature = "native-vm-lab", feature = "native-real")) {
-        switch_feedback("Native switching is not yet validated for physical PCs. Downloading the installer is not a Linux installation. No boot or power settings were changed.", true);
-        return;
-    }
     if probe::is_uefi() && !probe::enable_firmware_privilege() {
         if std::env::args().any(|arg| arg == "--switch-elevated") {
             switch_feedback("Windows did not grant the firmware privilege. Nothing was changed.", for_real);

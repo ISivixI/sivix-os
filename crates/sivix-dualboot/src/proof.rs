@@ -109,19 +109,15 @@ pub fn verified_entry() -> Result<u16, String> {
     proof.pick_entry(&entries, &order).ok_or_else(|| "No active Fedora EFI loader matches the verified installation".into())
 }
 
-/// The lab is the only place a real switch may be attempted until the
-/// full install and hibernation cycle is validated. Recheck at execution.
+/// Recheck at execution. `verified_entry` only passes on a PC where Sivix installed Fedora and
+/// Fedora confirmed its first boot, so ordinary builds may switch there and nowhere else.
 #[cfg(windows)]
 pub fn real_switch_entry() -> Result<u16, String> {
-    if cfg!(feature = "native-real") {
-        return verified_entry();
+    if cfg!(feature = "native-vm-lab") {
+        crate::lab::verify_guest()?;
+        let (_, letter) = check_receipt()?;
+        crate::lab::verify_virtual_disks(&letter)?;
     }
-    if !cfg!(feature = "native-vm-lab") {
-        return Err("Native switching has not been validated for physical PCs. No boot or power settings were changed. Use the Hyper-V installer lab first.".into());
-    }
-    crate::lab::verify_guest()?;
-    let (_, letter) = check_receipt()?;
-    crate::lab::verify_virtual_disks(&letter)?;
     verified_entry()
 }
 
